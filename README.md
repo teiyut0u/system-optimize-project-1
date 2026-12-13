@@ -14,6 +14,8 @@ git apply patch/prefetch-insertion.patch
 
 ## 获取镜像
 
+推荐直接从网盘获取镜像
+
 ### 获取打包好的镜像
 
 可以在[https://pan.baidu.com/s/17QOBgWnd9H4URrciLc1v_g?pwd=nubh](https://pan.baidu.com/s/17QOBgWnd9H4URrciLc1v_g?pwd=nubh) 获取`bolt-prefetch.tar.xz`
