@@ -729,6 +729,49 @@
   - `hot`: optimize executed (hot) PLT calls
   - `all`: optimize all PLT calls
 
+- `--prefetch-distance=<uint>`
+
+  Number of loop iterations to prefetch ahead
+
+- `--prefetch-indirect-index=<bool>`
+
+  Prefetch accesses whose address register is materialized by an LEA from the
+  value of the source load
+
+- `--prefetch-insertion=<value>`
+
+  Insert software data prefetches for gather loads in hot loops
+  - `none`: do not insert prefetches
+  - `hot`: insert prefetches in hot loops selected by the branch profile
+  - `profile`: insert prefetches only for gather loads that were observed in the
+  memory profile (see --parse-mem-profile)
+
+- `--prefetch-max-per-block=<uint>`
+
+  Maximum number of source loads handled per basic block
+
+- `--prefetch-max-per-function=<uint>`
+
+  Maximum number of prefetches inserted per function
+
+- `--prefetch-max-per-source=<uint>`
+
+  Maximum number of prefetches inserted per source load
+
+- `--prefetch-min-count=<uint>`
+
+  Minimum loop back-edge execution count to consider the loop hot
+
+- `--prefetch-min-mem-count=<uint>`
+
+  Minimum memory profile sample count for a gather load to be considered in
+  'profile' mode
+
+- `--prefetch-nested-loops=<bool>`
+
+  Also consider loops nested inside other loops (the inner loops usually
+  contain the actual memory accesses)
+
 - `--preserve-blocks-alignment`
 
   Try to preserve basic block alignment
@@ -1178,6 +1221,10 @@
 - `--print-plt`
 
   Print functions after PLT optimization
+
+- `--print-prefetch`
+
+  Print functions after prefetch insertion
 
 - `--print-regreassign`
 

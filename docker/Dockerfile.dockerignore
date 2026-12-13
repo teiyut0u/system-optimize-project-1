@@ -1,0 +1,69 @@
+# Build context filter for docker/Dockerfile. Docker/BuildKit picks this file
+# up automatically because it is named <dockerfile>.dockerignore.
+#
+# It is only used when the image is built directly from the root of the
+# repository:
+#
+#   docker build -f docker/Dockerfile -t bolt-prefetch .
+#
+# That sends the full tree minus the exclusions below (~2 GB) to the daemon.
+# The recommended way is docker/build.sh, which stages a 305 MB context with
+# exactly the sources the image needs and then builds from it; the exclusions
+# here are a best effort for the direct path.
+#
+# The context is the root of the llvm-project tree. Everything that is not
+# needed to build llvm-bolt or to run the benchmarks is filtered out here: the
+# LLVM tests and documentation (~1.4 GB), the build directory, the scratch
+# space of the experiments and the SPEC data sets that the experiments do not
+# touch (notably data/refspeed, which alone is almost 1 GB).
+#
+# Effective context size: ~240 MB (llvm/ without test+docs is 198 MB).
+
+# Everything is excluded by default and whitelisted below.
+*
+!CMakeLists.txt
+!cmake
+!llvm
+!bolt
+!third-party
+!workload
+!docker
+
+# --- LLVM ------------------------------------------------------------------
+llvm/test
+llvm/docs
+llvm/unittests
+llvm/benchmarks
+llvm/examples
+llvm/utils/lit/tests
+llvm/utils/gn
+llvm/utils/bazel
+
+# --- BOLT ------------------------------------------------------------------
+bolt/docs
+bolt/test
+bolt/unittests
+bolt/utils/docker
+bolt/utils/docker-tests
+
+# --- Benchmarks ------------------------------------------------------------
+# Only the four benchmarks that are used by the experiments, and from these
+# only the sources plus the test/train data sets.
+workload/cpu2026/benchspec/CPU/*
+!workload/cpu2026/benchspec/CPU/854.graph500_s
+!workload/cpu2026/benchspec/CPU/782.lbm_r
+!workload/cpu2026/benchspec/CPU/816.nab_s
+!workload/cpu2026/benchspec/CPU/734.vpr_r
+
+workload/cpu2026/benchspec/CPU/*/Docs
+workload/cpu2026/benchspec/CPU/*/Spec
+workload/cpu2026/benchspec/CPU/*/version.txt
+workload/cpu2026/benchspec/CPU/*/data/refspeed
+workload/cpu2026/benchspec/CPU/*/data/refrate
+workload/cpu2026/benchspec/CPU/*/data/*/output
+workload/cpu2026/benchspec/CPU/*/data/*/reftime
+workload/cpu2026/benchspec/CPU/*/data/*/refpower
+
+# 816.nab_s ships two large protein data bases that only the refspeed run uses.
+workload/cpu2026/benchspec/CPU/816.nab_s/data/all/input/1am0
+workload/cpu2026/benchspec/CPU/816.nab_s/data/all/input/3j1n

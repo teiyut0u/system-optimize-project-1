@@ -29,6 +29,16 @@ enum HeatmapModeKind {
   HM_Optional   // perf2bolt --heatmap
 };
 
+/// Strategy used by the software data prefetch insertion pass.
+enum PrefetchInsertionKind : char {
+  /// Do not insert prefetches.
+  PF_None = 0,
+  /// Insert prefetches in hot loops selected by the branch profile.
+  PF_Hot,
+  /// Only insert prefetches for gather loads seen in the memory profile.
+  PF_Profile
+};
+
 /// Strategy used to partition blocks into fragments.
 enum SplitFunctionsStrategy : char {
   /// Split each function into a hot and cold fragment using profiling

@@ -2334,6 +2334,236 @@ public:
     Inst.addOperand(MCOperand::createReg(AddrSegmentReg)); // AddrSegmentReg
   }
 
+  bool supportsDataPrefetch() const override { return true; }
+
+  bool createPrefetchFromLoad(MCInst &Prefetch, const MCInst &LoadInst,
+                              MCPhysReg Reg) const override {
+    const int MemOpNo = getMemoryOperandNo(LoadInst);
+    if (MemOpNo < 0)
+      return false;
+    const unsigned Off = static_cast<unsigned>(MemOpNo);
+    if (Off + X86::AddrSegmentReg >= MCPlus::getNumPrimeOperands(LoadInst))
+      return false;
+
+    Prefetch.clear();
+    Prefetch.setOpcode(X86::PREFETCHT0);
+    for (unsigned I = 0; I < X86::AddrNumOperands; ++I)
+      Prefetch.addOperand(LoadInst.getOperand(Off + I));
+
+    MCOperand &Index = Prefetch.getOperand(X86::AddrIndexReg);
+    if (Index.getReg() != X86::NoRegister) {
+      Index.setReg(Reg);
+      return true;
+    }
+    MCOperand &Base = Prefetch.getOperand(X86::AddrBaseReg);
+    if (Base.isReg() && Base.getReg() != X86::NoRegister &&
+        Base.getReg() != X86::RIP) {
+      Base.setReg(Reg);
+      return true;
+    }
+    return false;
+  }
+
+  bool replaceMemOperandVariableReg(MCInst &Inst,
+                                    MCPhysReg Reg) const override {
+    const int MemOpNo = getMemoryOperandNo(Inst);
+    if (MemOpNo < 0)
+      return false;
+    const unsigned Off = static_cast<unsigned>(MemOpNo);
+    if (Off + X86::AddrSegmentReg >= MCPlus::getNumPrimeOperands(Inst))
+      return false;
+
+    MCOperand &Index = Inst.getOperand(Off + X86::AddrIndexReg);
+    if (Index.getReg() != X86::NoRegister) {
+      Index.setReg(Reg);
+      return true;
+    }
+    MCOperand &Base = Inst.getOperand(Off + X86::AddrBaseReg);
+    if (Base.isReg() && Base.getReg() != X86::NoRegister &&
+        Base.getReg() != X86::RIP) {
+      Base.setReg(Reg);
+      return true;
+    }
+    return false;
+  }
+
+  bool getInductionStep(const MCInst &Inst, MCPhysReg Reg,
+                        int64_t &Step) const override {
+    switch (Inst.getOpcode()) {
+    default:
+      return false;
+    case X86::INC64r:
+    case X86::INC32r:
+      if (Inst.getOperand(0).getReg() != Reg)
+        return false;
+      Step = 1;
+      return true;
+    case X86::DEC64r:
+    case X86::DEC32r:
+      if (Inst.getOperand(0).getReg() != Reg)
+        return false;
+      Step = -1;
+      return true;
+    case X86::ADD64ri8:
+    case X86::ADD64ri32:
+    case X86::ADD32ri8:
+    case X86::ADD32ri:
+      if (Inst.getOperand(0).getReg() != Reg ||
+          Inst.getOperand(1).getReg() != Reg)
+        return false;
+      Step = Inst.getOperand(2).getImm();
+      return true;
+    case X86::SUB64ri8:
+    case X86::SUB64ri32:
+    case X86::SUB32ri8:
+    case X86::SUB32ri:
+      if (Inst.getOperand(0).getReg() != Reg ||
+          Inst.getOperand(1).getReg() != Reg)
+        return false;
+      Step = -Inst.getOperand(2).getImm();
+      return true;
+    case X86::LEA64r: {
+      // lea Disp(Reg), Reg
+      if (Inst.getOperand(0).getReg() != Reg ||
+          Inst.getOperand(1).getReg() != Reg)
+        return false;
+      if (Inst.getOperand(2).getImm() != 1 ||
+          Inst.getOperand(3).getReg() != X86::NoRegister)
+        return false;
+      if (!Inst.getOperand(4).isImm())
+        return false;
+      Step = Inst.getOperand(4).getImm();
+      return true;
+    }
+    }
+  }
+
+  void createAddImmNoFlags(MCInst &Inst, MCPhysReg Dst, MCPhysReg Src,
+                           int64_t Imm) const override {
+    Inst.clear();
+    Inst.setOpcode(X86::LEA64r);
+    Inst.addOperand(MCOperand::createReg(Dst));
+    Inst.addOperand(MCOperand::createReg(Src));
+    Inst.addOperand(MCOperand::createImm(1));
+    Inst.addOperand(MCOperand::createReg(X86::NoRegister));
+    Inst.addOperand(MCOperand::createImm(Imm));
+    Inst.addOperand(MCOperand::createReg(X86::NoRegister));
+  }
+
+  void createCompare(MCInst &Inst, MCPhysReg A, MCPhysReg B, bool IsImm,
+                     int64_t Imm) const override {
+    Inst.clear();
+    if (IsImm) {
+      Inst.setOpcode(X86::CMP64ri32);
+      Inst.addOperand(MCOperand::createReg(A));
+      Inst.addOperand(MCOperand::createImm(Imm));
+      return;
+    }
+    Inst.setOpcode(X86::CMP64rr);
+    Inst.addOperand(MCOperand::createReg(A));
+    Inst.addOperand(MCOperand::createReg(B));
+  }
+
+  void createCondMoveAboveEqual(MCInst &Inst, MCPhysReg Dst,
+                                MCPhysReg Src) const override {
+    Inst.clear();
+    Inst.setOpcode(X86::CMOV64rr);
+    Inst.addOperand(MCOperand::createReg(Dst));
+    Inst.addOperand(MCOperand::createReg(Dst));
+    Inst.addOperand(MCOperand::createReg(Src));
+    Inst.addOperand(MCOperand::createImm(X86::COND_AE));
+  }
+
+  bool getLoopUpperBound(const MCInst &Cmp, const MCInst &Branch,
+                         MCPhysReg IVReg, bool ExitsOnTrue, MCPhysReg &BoundReg,
+                         int64_t &BoundImm, bool &IsStrict) const override {
+    MCPhysReg A = 0, B = 0;
+    bool HasImm = false;
+    int64_t Imm = 0;
+    switch (Cmp.getOpcode()) {
+    default:
+      return false;
+    case X86::CMP64rr:
+    case X86::CMP32rr:
+      A = Cmp.getOperand(0).getReg();
+      B = Cmp.getOperand(1).getReg();
+      break;
+    case X86::CMP64ri8:
+    case X86::CMP64ri32:
+    case X86::CMP32ri8:
+    case X86::CMP32ri:
+      A = Cmp.getOperand(0).getReg();
+      HasImm = true;
+      Imm = Cmp.getOperand(1).getImm();
+      break;
+    }
+
+    bool IVIsFirst;
+    if (A == IVReg)
+      IVIsFirst = true;
+    else if (!HasImm && B == IVReg)
+      IVIsFirst = false;
+    else
+      return false;
+
+    unsigned CC = getCondCode(Branch);
+    // Condition that holds on the loop body (non-exiting) path.
+    unsigned BodyCC = ExitsOnTrue ? getInvertedCondCode(CC) : CC;
+    if (BodyCC == X86::COND_INVALID)
+      return false;
+
+    // Pointer-style loops (p != end) with an increasing induction variable
+    // provide a strict upper bound: p < end on the loop body path.
+    if (BodyCC == X86::COND_E || BodyCC == X86::COND_NE) {
+      IsStrict = true;
+      if (HasImm) {
+        BoundReg = X86::NoRegister;
+        BoundImm = Imm;
+      } else {
+        BoundReg = IVIsFirst ? B : A;
+        BoundImm = 0;
+      }
+      return true;
+    }
+
+    if (IVIsFirst) {
+      switch (BodyCC) {
+      case X86::COND_B:
+      case X86::COND_L:
+        IsStrict = true;
+        break;
+      case X86::COND_BE:
+      case X86::COND_LE:
+        IsStrict = false;
+        break;
+      default:
+        return false;
+      }
+    } else {
+      switch (BodyCC) {
+      case X86::COND_A:
+      case X86::COND_G:
+        IsStrict = true;
+        break;
+      case X86::COND_AE:
+      case X86::COND_GE:
+        IsStrict = false;
+        break;
+      default:
+        return false;
+      }
+    }
+
+    if (HasImm) {
+      BoundReg = X86::NoRegister;
+      BoundImm = Imm;
+    } else {
+      BoundReg = IVIsFirst ? B : A;
+      BoundImm = 0;
+    }
+    return true;
+  }
+
   InstructionListType createLoadImmediate(const MCPhysReg Dest,
                                           uint64_t Imm) const override {
     InstructionListType Insts;

@@ -27,6 +27,7 @@ add_llvm_library(LLVMBOLTPasses
   PAuthGadgetScanner.cpp
   PettisAndHansen.cpp
   PLTCall.cpp
+  PrefetchInsertion.cpp
   PointerAuthCFIAnalyzer.cpp
   PointerAuthCFIFixup.cpp
   ProfileQualityStats.cpp

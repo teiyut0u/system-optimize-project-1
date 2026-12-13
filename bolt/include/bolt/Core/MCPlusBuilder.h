@@ -2033,6 +2033,71 @@ public:
     llvm_unreachable("not implemented");
   }
 
+  /// Return true if the target supports software data prefetch instructions
+  /// (e.g. PREFETCHT0 on X86).
+  virtual bool supportsDataPrefetch() const { return false; }
+
+  /// Create a data prefetch instruction for the cache line accessed by
+  /// \p LoadInst, but using \p Reg as the "variable" register of the memory
+  /// operand, i.e. the index register if the operand has one, otherwise the
+  /// base register. The low-level address computation (displacement, scale,
+  /// segment, relocations) is copied from \p LoadInst.
+  virtual bool createPrefetchFromLoad(MCInst &Prefetch, const MCInst &LoadInst,
+                                      MCPhysReg Reg) const {
+    return false;
+  }
+
+  /// Replace the "variable" register of the memory operand of \p Inst, i.e.
+  /// the index register if the operand has one, otherwise the base register,
+  /// with \p Reg. Return false if the operand could not be adjusted.
+  virtual bool replaceMemOperandVariableReg(MCInst &Inst, MCPhysReg Reg) const {
+    return false;
+  }
+
+  /// If \p Inst updates \p Reg by adding a compile-time constant, return true
+  /// and set \p Step to the value of the increment (can be negative).
+  virtual bool getInductionStep(const MCInst &Inst, MCPhysReg Reg,
+                                int64_t &Step) const {
+    return false;
+  }
+
+  /// Create "Dst = Src + Imm" without modifying the flags register.
+  virtual void createAddImmNoFlags(MCInst &Inst, MCPhysReg Dst, MCPhysReg Src,
+                                   int64_t Imm) const {
+    llvm_unreachable("not implemented");
+  }
+
+  /// Create a comparison of \p A against \p B (or immediate \p Imm when
+  /// \p IsImm is set), setting the flags register to the result of A - B.
+  virtual void createCompare(MCInst &Inst, MCPhysReg A, MCPhysReg B,
+                             bool IsImm = false, int64_t Imm = 0) const {
+    llvm_unreachable("not implemented");
+  }
+
+  /// Create "if (Dst >= Src) Dst = Src" using an unsigned comparison.
+  virtual void createCondMoveAboveEqual(MCInst &Inst, MCPhysReg Dst,
+                                        MCPhysReg Src) const {
+    llvm_unreachable("not implemented");
+  }
+
+  /// Analyze a loop exit test. \p Cmp compares \p IVReg against a register or
+  /// an immediate, and \p Branch is the conditional branch that consumes the
+  /// result of \p Cmp. If \p ExitsOnTrue is true, the branch exits the loop
+  /// when the condition holds, otherwise the fall-through path exits the loop.
+  ///
+  /// On success, return true and describe the upper bound that is guaranteed
+  /// to hold on the (non-exiting) loop body path:
+  ///   IsStrict == true:   IVReg <  Bound
+  ///   IsStrict == false:  IVReg <= Bound
+  /// The bound is either a register (BoundReg) or an immediate (BoundImm),
+  /// with BoundReg set to NoRegister in the latter case.
+  virtual bool getLoopUpperBound(const MCInst &Cmp, const MCInst &Branch,
+                                 MCPhysReg IVReg, bool ExitsOnTrue,
+                                 MCPhysReg &BoundReg, int64_t &BoundImm,
+                                 bool &IsStrict) const {
+    return false;
+  }
+
   /// Create a fragment of code (sequence of instructions) that load a 32-bit
   /// address from memory, zero-extends it to 64 and jump to it (indirect jump).
   virtual void

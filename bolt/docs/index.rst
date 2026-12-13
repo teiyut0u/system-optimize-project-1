@@ -43,4 +43,5 @@ Design Documentation
    BAT
    BinaryAnalysis
    PointerAuthDesign
+   PrefetchInsertion
    RuntimeLibrary

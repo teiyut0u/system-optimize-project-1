@@ -1,44 +1,41 @@
-# The LLVM Compiler Infrastructure
+本repo在llvmorg-23.1.5 的 BOLT 中新增的一个优化 pass：为热循环中的间接聚集访问（gather load）插入软件数据预取指令。
 
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/llvm/llvm-project/badge)](https://securityscorecards.dev/viewer/?uri=github.com/llvm/llvm-project)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/8273/badge)](https://www.bestpractices.dev/projects/8273)
-[![libc++](https://github.com/llvm/llvm-project/actions/workflows/libcxx-build-and-test.yaml/badge.svg?branch=main&event=schedule)](https://github.com/llvm/llvm-project/actions/workflows/libcxx-build-and-test.yaml?query=event%3Aschedule)
+# patch
 
-Welcome to the LLVM project!
+patch 在 [`patch/prefetch-insertion.patch`](patch/prefetch-insertion.patch)
 
-This repository contains the source code for LLVM, a toolkit for the
-construction of highly optimized compilers, optimizers, and run-time
-environments.
+应用patch：
 
-The LLVM project has multiple components. The core of the project is
-itself called "LLVM". This contains all of the tools, libraries, and header
-files needed to process intermediate representations and convert them into
-object files. Tools include an assembler, disassembler, bitcode analyzer, and
-bitcode optimizer.
+```bash
+git apply patch/prefetch-insertion.patch
+```
 
-C-like languages use the [Clang](https://clang.llvm.org/) frontend. This
-component compiles C, C++, Objective-C, and Objective-C++ code into LLVM bitcode
--- and from there into object files, using LLVM.
+# docker
 
-Other components include:
-the [libc++ C++ standard library](https://libcxx.llvm.org),
-the [LLD linker](https://lld.llvm.org), and more.
+## 获取镜像
 
-## Getting the Source Code and Building LLVM
+### 获取打包好的镜像
 
-Consult the
-[Getting Started with LLVM](https://llvm.org/docs/GettingStarted.html#getting-the-source-code-and-building-llvm)
-page for information on building and running LLVM.
+可以在[https://pan.baidu.com/s/17QOBgWnd9H4URrciLc1v_g?pwd=nubh](https://pan.baidu.com/s/17QOBgWnd9H4URrciLc1v_g?pwd=nubh) 获取`bolt-prefetch.tar.xz`
 
-For information on how to contribute to the LLVM project, please take a look at
-the [Contributing to LLVM](https://llvm.org/docs/Contributing.html) guide.
+解压导入命令为：
+```bash
+xz -dc bolt-prefetch.tar.xz | docker load
+```
 
-## Getting in touch
+### 打包镜像
 
-Join the [LLVM Discourse forums](https://discourse.llvm.org/), [Discord
-chat](https://discord.gg/xS7Z362),
-[LLVM Office Hours](https://llvm.org/docs/GettingInvolved.html#office-hours) or
-[Regular sync-ups](https://llvm.org/docs/GettingInvolved.html#online-sync-ups).
+docker 打包相关文件在 [`docker/`](docker/)
 
-The LLVM project has adopted a [code of conduct](https://llvm.org/docs/CodeOfConduct.html) for
-participants to all modes of communication within the project.
+其中，[`docker/build.sh`](docker/build.sh)为镜像构架脚本，该脚本假设 `workload/cpu2026/` 里有speccpu2026。
+
+## 使用镜像
+
+[`docker/launch.sh`](docker/launch.sh)为启动脚本，默认镜像为`bolt-prefetch:dev`
+
+`docker/launch.sh --help`会输出详细的使用信息。推荐使用启动脚本，可以自动完成一些配置。
+
+# 设计文档
+
+设计文档在 [`design_document/design_document.pdf`](design_document/design_document.pdf)
+

@@ -1,0 +1,2278 @@
+diff --git a/bolt/docs/CommandLineArgumentReference.md b/bolt/docs/CommandLineArgumentReference.md
+index bf706ba3a..24737cef5 100644
+--- a/bolt/docs/CommandLineArgumentReference.md
++++ b/bolt/docs/CommandLineArgumentReference.md
+@@ -729,6 +729,49 @@
+   - `hot`: optimize executed (hot) PLT calls
+   - `all`: optimize all PLT calls
+ 
++- `--prefetch-distance=<uint>`
++
++  Number of loop iterations to prefetch ahead
++
++- `--prefetch-indirect-index=<bool>`
++
++  Prefetch accesses whose address register is materialized by an LEA from the
++  value of the source load
++
++- `--prefetch-insertion=<value>`
++
++  Insert software data prefetches for gather loads in hot loops
++  - `none`: do not insert prefetches
++  - `hot`: insert prefetches in hot loops selected by the branch profile
++  - `profile`: insert prefetches only for gather loads that were observed in the
++  memory profile (see --parse-mem-profile)
++
++- `--prefetch-max-per-block=<uint>`
++
++  Maximum number of source loads handled per basic block
++
++- `--prefetch-max-per-function=<uint>`
++
++  Maximum number of prefetches inserted per function
++
++- `--prefetch-max-per-source=<uint>`
++
++  Maximum number of prefetches inserted per source load
++
++- `--prefetch-min-count=<uint>`
++
++  Minimum loop back-edge execution count to consider the loop hot
++
++- `--prefetch-min-mem-count=<uint>`
++
++  Minimum memory profile sample count for a gather load to be considered in
++  'profile' mode
++
++- `--prefetch-nested-loops=<bool>`
++
++  Also consider loops nested inside other loops (the inner loops usually
++  contain the actual memory accesses)
++
+ - `--preserve-blocks-alignment`
+ 
+   Try to preserve basic block alignment
+@@ -1179,6 +1222,10 @@
+ 
+   Print functions after PLT optimization
+ 
++- `--print-prefetch`
++
++  Print functions after prefetch insertion
++
+ - `--print-regreassign`
+ 
+   Print functions after regreassign pass
+diff --git a/bolt/docs/PrefetchInsertion.md b/bolt/docs/PrefetchInsertion.md
+new file mode 100644
+index 000000000..f279341a4
+--- /dev/null
++++ b/bolt/docs/PrefetchInsertion.md
+@@ -0,0 +1,495 @@
++# Software Data Prefetch Insertion
++
++## Motivation
++
++BOLT is a post-link optimizer that mainly improves code layout. Its
++optimizations reduce front-end stalls, but they do not address back-end stalls
++caused by cache misses on data accesses. Hardware prefetchers handle regular,
++sequential access patterns very well, but they cannot predict the addresses of
++*irregular* accesses, such as hash table probes or accesses through an index
++array:
++
++```c
++for (i = 0; i < n; ++i) {
++  j = index[i];    /* source load: address depends on the induction variable */
++  sum += data[j];  /* gather load: address is unpredictable for the hardware */
++}
++```
++
++The load of `data[j]` misses the data cache frequently, and the latency cannot
++be hidden by the out-of-order core because the address of the *next* gather
++depends on data that is itself far away in memory.
++
++The `prefetch-insertion` pass addresses this problem by inserting software data
++prefetch instructions (`PREFETCHT0` on X86) for gather accesses. For iteration
++`i` it issues a prefetch for the address that will be accessed in iteration
++`i + D`, where `D` is the prefetch distance. This converts a large fraction of
++data cache misses into hits at the cost of a few extra instructions.
++
++## Terminology
++
++The measurements below compare three binaries:
++
++* **raw** -- the input binary, built with `-O2` and no BOLT.
++* **original BOLT** -- BOLT with the default optimizations only
++  (`--reorder-blocks=ext-tsp --reorder-functions=hfsort -split-functions`).
++* **BOLT+prefetch** -- the same BOLT invocation with
++  `--prefetch-insertion=hot` (all other prefetch options at their defaults,
++  i.e. distance 8).
++
++## Algorithm
++
++The pass is profile-guided and conservative. It considers every function with a
++valid profile that BOLT can model statically (see Limitations).
++
++### Loop selection
++
++All loops of the function are considered, **including loops nested inside other
++loops**, and they are processed in decreasing order of their profiled back-edge
++count (`--prefetch-min-count`). Cold basic blocks are not analyzed. Inner loops
++are therefore handled before the outer loops that also contain their blocks, and
++every basic block is analyzed once, in the context of the hottest loop that
++contains it.
++
++Nested loops matter in practice: the loop that contains the actual memory
++accesses is often the inner one, while the parent loop is executed only a few
++times and has no (or a negligible) back-edge count. Ignoring nested loops makes
++the pass skip the whole function in that case.
++
++`--prefetch-nested-loops=false` restores the old behavior of looking at
++top-level loops only.
++
++### Source loads
++
++For every hot loop and every basic block of that loop, the pass looks for
++*source loads*. A load is a source load if all of the following hold:
++
++1. It is a plain load (`MOV`-style) with a register destination.
++2. Its memory operand contains a register that is a simple induction variable
++   of the loop: every instruction that writes the register inside the loop is
++   an `add`/`sub`/`inc`/`dec`/`lea` with the same compile-time constant step,
++   and the step is positive.
++3. That register is the *only* variable part of the address. It is either the
++   (scaled) index register, or the base register of an operand without an index
++   register.
++4. The other register of the memory operand is loop invariant.
++5. Every write to the induction variable happens after the insertion point (the
++   insertion block dominates all update blocks), so the register holds the
++   value of the current iteration at the insertion point.
++6. The loop has a single exit test that bounds the induction variable from
++   above, and the bound is an immediate or a loop-invariant register. Both
++   top-tested loops (`i < n`) and pointer-style loops (`p != end`) are
++   supported.
++
++A basic block can contain **several source loads**; each of them is handled
++(up to `--prefetch-max-per-block`). This is common in practice, e.g. for the two
++endpoints of a packed edge (`v0 = IJ[k].v0; v1 = IJ[k].v1; ...`), which are two
++independent loads in the same block.
++
++### Gather accesses
++
++A memory access is a gather access of a source load if the value produced by
++the source load is the variable part of its address. Two forms are recognized:
++
++* the loaded value is used directly as the (scaled) index register or as the
++  only base register of the access, and
++* the loaded value is used by an `LEA` that materializes the address register,
++  which is then dereferenced by the access
++  (`lea (%base,%v,8),%tmp; mov (%tmp),%dst`). The `LEA` has to be in the same
++  block as the access, but not necessarily in the block of the source load.
++
++The second form is what compilers usually emit when the same address is
++reused, and it is frequent in real code. It can be disabled with
++`--prefetch-indirect-index=false`.
++
++The value and the register that carries it do not have to be spelled the same
++way. A 32-bit load zero-extends into the 64-bit register, so the sequence
++
++```text
++  movl  index(%i), %ecx      # 32-bit source load
++  movq  data(%rcx), %rax     # gather through the 64-bit alias
++```
++
++is a gather of `data[j]` on the value of `index[i]`, and it is the form that
++compilers emit for `uint32_t j = index[i];`. Smaller sub-registers (8 and 16
++bits) are rejected because they leave the upper bits of the address register
++untouched.
++
++Every gather access has to be executed after the source load in every
++iteration (the source block dominates the access block, or the access follows
++the source load in the same block). In `profile` mode, only gather accesses
++that were observed in the BOLT memory profile are considered (see
++`--parse-mem-profile`). Accesses that share the same address expression are
++merged so that a single prefetch is issued.
++
++### Transformation
++
++For every source load with at least one gather access, the pass inserts the
++following sequence right after the source load:
++
++```text
++  lea     D*step(IV), %index        # candidate index for iteration i + D
++  cmp     Bound, %index
++  cmovae  IV, %index                # clamp to the current (valid) index
++  mov     index[%index], %value     # duplicate the source load
++  prefetcht0 data[%value]           # prefetch the future gather address
++```
++
++A single duplicated load can feed several prefetch instructions; the number of
++prefetches per source load is limited by `--prefetch-max-per-source`.
++
++The sequence needs one register. When only one general purpose register is dead
++at the insertion point, the duplicated load overwrites the advanced index, which
++the load itself consumes and which is not needed afterwards:
++
++```text
++  lea     D*step(IV), %r        # candidate index for iteration i + D
++  cmp     Bound, %r
++  cmovae  IV, %r                # clamp to the current (valid) index
++  movl    index[%r], %r         # duplicate the source load, %r is dead now
++  prefetcht0 data[%r]           # prefetch the future gather address
++```
++
++### Sharing the advanced index
++
++Source loads of the same basic block often share the induction variable, the
++step and the loop bound (the two endpoints of an edge are the typical case). In
++that situation the advanced index is computed and clamped only once and kept in
++a register, and the following source loads only issue their duplicated load:
++
++```text
++  lea     D*step(IV), %index        # computed for the first source load
++  cmp     Bound, %index
++  cmovae  IV, %index
++  mov     src[%index], %value       # first source load
++  prefetcht0 ...
++  mov     src2[%index], %value      # second source load, index reused
++  prefetcht0 ...
++```
++
++The index register is reused only if no instruction between the two source
++loads overwrites it, it is not live after the second source load, and a second
++dead register is available for the duplicated value. When only one dead register
++is available the pass recomputes the clamp for every source load, which is
++always correct but costs three more instructions per source load.
++
++## Safety
++
++The transformation does not change the program semantics:
++
++* Prefetch instructions are hints. They never fault and never change
++  architectural state.
++* The duplicated load is executed at most `D` iterations ahead of the original
++  one. If the candidate index is not smaller than the loop bound, it is replaced
++  by the current index, which is known to be valid at that point. The
++  duplicated load therefore only accesses elements that the loop itself
++  accesses.
++* Every inserted sequence is only emitted if the flags register and the scratch
++  registers are dead after the insertion point, as computed by BOLT's liveness
++  analysis, so the sequence cannot clobber a value that the surrounding code or
++  a sequence inserted earlier in the same block still needs.
++* The access form is restricted so that the register rewritten when the
++  prefetch is built is exactly the register that carries the loaded value, or
++  its 64-bit parent in the case of a 32-bit load (the duplicated load keeps the
++  width of the original one, so the upper half of the address register is still
++  zero).
++* Functions with exception handling ranges are skipped, because the pass does
++  not update exception handling metadata.
++
++When the loop does not match the pattern above, the pass leaves the function
++unchanged. Enabling the option on a workload without gather loops is therefore
++a no-op, and the reordered binary is bit-identical to the one produced by
++original BOLT (verified on SPEC CPU2026 `782.lbm_r`, see below).
++
++## Options
++
++```text
++-prefetch-insertion=<none|hot|profile>
++-prefetch-distance=<uint>          # iterations to prefetch ahead (default: 8)
++-prefetch-min-count=<uint>         # minimum loop back-edge count (default: 1000)
++-prefetch-min-mem-count=<uint>     # memory profile samples for 'profile' mode
++                                   # (default: 1)
++-prefetch-max-per-source=<uint>    # prefetches per source load (default: 2)
++-prefetch-max-per-block=<uint>     # source loads per basic block (default: 4)
++-prefetch-max-per-function=<uint>  # prefetches per function (default: 8)
++-prefetch-nested-loops=<bool>      # consider nested loops (default: true)
++-prefetch-indirect-index=<bool>    # LEA-materialized addresses (default: true)
++```
++
++`hot` mode uses the branch profile to select hot loops. `profile` mode
++additionally requires every gather load to have been observed in the BOLT
++memory profile (produced by `perf2bolt` from a `perf.data` file that contains
++`mem-loads` events, e.g. recorded with `perf mem record`). This restricts the
++transformation to loads that were seen accessing memory in the profiled run and
++is the recommended mode when a memory profile is available.
++
++`--prefetch-max-per-block=1` together with
++`--prefetch-indirect-index=false --prefetch-nested-loops=false` reproduces the
++original, most conservative variant of the pass (one source load per block,
++directly indexed gathers only, top-level loops only). It is useful for
++workloads with a small working set, where the additional instructions are not
++amortized by saved cache misses.
++
++## Usage
++
++```bash
++perf mem record -t load -l 100 -- ./application        # optional memory profile
++perf2bolt ./application -p perf.data -o app.fdata      # includes mem profile
++llvm-bolt ./application -data app.fdata -o app.bolt \
++  --reorder-blocks=ext-tsp --reorder-functions=hfsort \
++  --prefetch-insertion=profile --prefetch-distance=8
++```
++
++## Experimental results
++
++The numbers below are medians of interleaved rounds on the machine described in
++the next section. The machine is shared, so absolute times differ between
++sessions; the ratios are what matters. The end-to-end numbers are produced by
++the driver scripts of `docker/` (see `docker/README.md`), which write them to
++`results/bench.<dataset>.txt` and `results/summary.<dataset>.md`; the finer
++breakdowns below (`bfs` phase timings, ablation, distance sweep, hardware
++counters) were measured in earlier sessions with dedicated scripts that are not
++part of that flow.
++
++### Setup
++
++* Machine: 2 x Intel Xeon Gold 6326 (64 cores in total, 24 MB L3 per socket),
++  Ubuntu 24.04, gcc 13.3.
++* Benchmarks: the four workloads of the `docker/` image, all built with `gcc
++  -O2` and linked with `-Wl,-q` so that BOLT can read the relocations:
++
++  | workload | build | what it does |
++  | --- | --- | --- |
++  | `854.graph500_s` | `-O2 -fopenmp` | graph generation, BFS, Floyd-Warshall |
++  | `816.nab_s` | `-O2 -fopenmp` | molecular dynamics |
++  | `782.lbm_r` | `-O2` | 3D lattice Boltzmann (streaming stencil) |
++  | `734.vpr_r` | `-O2` | FPGA place and route |
++
++* Profile: a branch profile of the test data set, collected with BOLT's
++  instrumentation (`-instrument`, `merge-fdata`). The profile only selects the
++  hot loops; collecting it on one data set and optimizing for another gives the
++  same inserted prefetches and the same speedup (verified on `854.graph500_s`
++  train: -5.2% with the test profile, -5.4% with the train profile). A perf
++  profile (`perf2bolt`) yields the same six prefetches for `854.graph500_s`,
++  but marks a different loop as hot in `816.nab_s` (one without an induction
++  variable), where nothing is inserted.
++* Measurement: every variant is run the same number of times in an interleaved
++  round-robin on a pinned core (`taskset`), the median is reported. The machine
++  is shared, so absolute times differ between sessions; only ratios within one
++  session are compared. `OMP_NUM_THREADS=1`, i.e. all numbers are
++  single-threaded.
++
++The three names used in the tables:
++
++* **raw** -- the input binary, built with `-O2` and no BOLT.
++* **original BOLT** -- BOLT with code layout only
++  (`--reorder-blocks=ext-tsp --reorder-functions=hfsort -split-functions`).
++* **BOLT+prefetch** -- the same invocation plus `--prefetch-insertion=hot`
++  (all other prefetch options at their defaults, i.e. distance 8).
++
++`run_all.sh --reps 7` of the container reproduces them (see `docker/README.md`).
++
++### What the pass does on each workload
++
++| workload | data set | prefetches | `.text` differs from original BOLT | reason |
++| --- | --- | --- | --- | --- |
++| `854.graph500_s` | test/train | 6 | yes | gather loops in `verify_bfs_tree`, `setup_deg_off` |
++| `816.nab_s` | test/train | 6 | yes | the neighbor list gathers particle data through an index |
++| `782.lbm_r` | test/train | 0 | no | sequential stencil |
++| `734.vpr_r` | test/train | 43 | yes | gathers in 17 functions of the placer and the router; no measurable gain (see below) |
++
++For `782.lbm_r`, which gets no prefetches, the output is identical to original
++BOLT in every section except `.note.bolt_info`, which records the BOLT command
++line of the run (`check.sh` compares the `.text` section byte by byte). Enabling
++the pass on such a workload therefore cannot change its behavior or its speed,
++and the 2-4% differences between the variants in the table below are the noise
++floor of the machine.
++
++### Runtime of the complete workloads
++
++Medians of interleaved rounds, test and train data sets.
++
++| workload | data set | raw | original BOLT | BOLT+prefetch | vs original BOLT |
++| --- | --- | --- | --- | --- | --- |
++| `854.graph500_s` | test | 5.424 | 5.382 | 5.126 | **-4.8%** |
++| `854.graph500_s` | train | 54.127 | 50.989 | 47.987 | **-5.9%** (-11.3% vs raw) |
++| `816.nab_s` | test | 1.194 | 1.202 | 1.183 | -1.6% |
++| `816.nab_s` | train | 74.970 | 76.049 | 75.096 | -1.3% |
++| `782.lbm_r` | test | 4.605 | 4.571 | 4.675 | +2.3% (noise) |
++| `782.lbm_r` | train | 47.148 | 45.519 | 47.425 | +4.2% (noise) |
++| `734.vpr_r` | test | 18.093 | 18.325 | 18.036 | -1.6% |
++| `734.vpr_r` | train | 44.084 | 43.539 | 42.784 | -1.7% |
++
++Across sessions the gain on the complete `854.graph500_s` workload varies
++between -2% and -5% (test) and -2% and -3% (train), depending on how loaded the
++machine is; the `bfs` phase measurement below is more stable because it excludes
++the unaffected phases.
++
++`854.graph500_s` is the only workload whose runtime changes clearly. The two
++optimized binaries of `782.lbm_r` are identical apart from `.note.bolt_info`, so
++the 2-4% difference between its variants is the noise floor, and the `816.nab_s`
++and `734.vpr_r` numbers are of the same order: they say "no regression" rather
++than "a gain". `816.nab_s` is the interesting negative case: the pass finds a
++gather loop and inserts six prefetches, but the loop is not limited by the
++latency of those loads (the working set is small enough for the prefetches to
++only add instructions), so its runtime does not change.
++
++### `854.graph500_s` in detail
++
++The benchmark has four phases: `prep` (graph generation), `bfs`
++(breadth-first search and its verification), `apsp` (Floyd-Warshall) and
++`verify` (comparison of the APSP results). Only `prep` (`setup_deg_off`) and
++`bfs` (`verify_bfs_tree`) contain code that matches the pattern.
++
++| function | prefetches | what is prefetched |
++| --- | --- | --- |
++| `verify_bfs_tree._omp_fn.0` | 4 | `bfs_tree[v0]`, `level[v0]`, `bfs_tree[v1]`, `level[v1]` of the edge `k+8` |
++| `setup_deg_off._omp_fn.0` | 2 | the degree/offset arrays of the element `k+8` |
++
++Generated code for the inner loop of `verify_bfs_tree` (two source loads of a
++packed edge):
++
++```text
++  movq    (%rcx), %rax           # v0 = IJ[k].v0
++  leaq    0x80(%rcx), %rdi       # candidate index, 8 edges = 0x80 bytes ahead
++  cmpq    %rsi, %rdi
++  cmovaeq %rcx, %rdi             # clamp to the current index
++  movq    (%rdi), %rdx           # v0' = IJ[k+8].v0
++  prefetcht0 (%r12,%rdx,8)       # prefetch bfs_tree[v0']
++  prefetcht0 (%r8,%rdx,8)        # prefetch level[v0']
++  movq    0x8(%rcx), %rdx        # v1 = IJ[k].v1
++  leaq    0x80(%rcx), %rdi
++  cmpq    %rsi, %rdi
++  cmovaeq %rcx, %rdi
++  movq    0x8(%rdi), %rdi        # v1' = IJ[k+8].v1
++  prefetcht0 (%r12,%rdi,8)       # prefetch bfs_tree[v1']
++  prefetcht0 (%r8,%rdi,8)        # prefetch level[v1']
++```
++
++#### Effect on the hot phase, ablation
++
++`bfs` phase only, train data set with 5 rounds and test data set with 9 rounds.
++The ablation disables the features one by one:
++
++* `orig` = `--prefetch-max-per-block=1 --prefetch-indirect-index=false
++  --prefetch-nested-loops=false` (the conservative variant, 3 prefetches),
++* `+block` = additionally several source loads per block (5 prefetches),
++* `full` = additionally LEA-materialized addresses and nested loops
++  (6 prefetches; the nested loop support does not fire on this benchmark).
++
++| binary | train bfs | vs original BOLT | test bfs | vs original BOLT |
++| --- | --- | --- | --- | --- |
++| original BOLT | 23.150 | -- | 3.358 | -- |
++| `orig` | 22.177 | -4.2% | 3.258 | -3.0% |
++| `+block` | 22.153 | -4.3% | 3.291 | -2.0% |
++| `full` | 21.864 | **-5.6%** | 3.258 | **-3.0%** |
++
++The data sets differ in the size of the arrays that are accessed through the
++gathered index: the test graph has 2^18 vertices and the `bfs_tree`, `level`
++and `seen_edge` arrays occupy 8 MB in total, the train graph has 2^20 vertices
++and the same arrays occupy 32 MB. The L3 cache of the test machine is 24 MB, so
++on the test data set most of the gathers hit in the last-level cache while on
++the train data set they miss to memory. On the small data set the additional
++instructions of a second source load are only partially amortized (`+block` is
++slower than `orig`), and the LEA form is what makes `full` catch up. On the
++train data set every additional prefetch pays off.
++
++#### Hardware counters (train, `bfs` phase)
++
++`perf stat` on the complete `bfs` phase, average of two runs:
++
++| binary | cycles | instructions | LLC-load-misses | IPC |
++| --- | --- | --- | --- | --- |
++| raw | 75.3 G | 57.55 G | 153 M | 0.76 |
++| original BOLT | 76.2 G | 58.55 G | 151 M | 0.77 |
++| BOLT+prefetch | 72.4 G | 71.60 G | 60 M | 0.99 |
++
++The counter set is multiplexed, so the cycle and miss counts vary by a few
++percent between runs; the instruction counts do not. The pass adds 22%
++instructions to the phase but removes 60% of the last-level cache load misses
++relative to original BOLT, which raises the IPC from 0.77 to 0.99 and lowers the
++cycle count by 5%.
++
++#### Prefetch distance
++
++`test` data set, `bfs` phase, 9 rounds, `--prefetch-insertion=hot` with
++different `--prefetch-distance` values:
++
++| distance | test bfs | vs original BOLT |
++| --- | --- | --- |
++| 8 | 3.258 | **-3.0%** |
++| 16 | 3.286 | -2.5% |
++| 32 | 3.295 | -2.2% |
++| 64 | 3.362 | -0.2% |
++| 128 | 3.586 | +6.4% |
++
++(measured in a separate session, original BOLT: 3.369 s there; the distance
++changes the prefetched address, not the number of inserted prefetches.)
++
++For this data set the latency to hide is a last-level cache hit (about 50
++cycles) and eight iterations of the loop are enough. Larger distances issue the
++prefetch too early, so the line is evicted from L1 before it is used. For data
++sets that miss to memory the optimum moves towards 16-32; 8 is the best default
++for the measured benchmark.
++
++### Functional correctness
++
++* `854.graph500_s` validates itself: `verify_bfs_tree` checks the BFS tree and
++  the `verify` phase compares the APSP distances computed by Floyd-Warshall
++  with the reference Dijkstra results. The `bfs.out`, `apsp.out`, `verify.out`
++  and `dist.bin` outputs of BOLT+prefetch are identical to the ones produced by
++  raw and by original BOLT, for the test and the train data set.
++* `816.nab_s`, `782.lbm_r` and `734.vpr_r` print a checksum, an energy value or
++  the placement/route result, which `check.sh` compares between the three
++  variants as well (for `vpr` with the path of the binary masked out of its
++  echoed command line).
++* The BOLT test suite passes with the change, including four tests for this pass
++  (`bolt/test/X86/prefetch-insertion{,-multi,-nested,-subreg}.s`).
++
++## Applicability
++
++The optimization is effective on workloads that are limited by the latency of
++data cache misses on irregular accesses:
++
++* graph traversal and graph verification (SPEC CPU2026 `854.graph500_s`: -3.0%
++  on the `bfs` phase and -4.8% end to end on the test data set, -5.6% on the
++  `bfs` phase and -5.9% end to end on the train data set),
++* hash table and index lookups over large tables,
++* gather loops over index arrays.
++
++It is not expected to help, and is a no-op or neutral, on:
++
++* streaming loops and stencils, which already benefit from hardware prefetchers
++  (`782.lbm_r`),
++* irregular accesses whose address is not a simple function of a loaded value,
++  e.g. B-tree and hash probes of a database, bitmap probes (`bitmap[v >> 6]`)
++  or atomic read-modify-write (`fetch_add(&xoff[v], 1)`) -- the last two appear
++  in the hot loops of `854.graph500_s` and are not optimized,
++* gathers that are not latency-bound, where the prefetches only add
++  instructions (`734.vpr_r`: 43 prefetches in 17 functions, no measurable
++  change),
++* pointer chasing (`p = tree[p]`), where the next address depends on the
++  previous load,
++* compute-bound code and code limited by the front end (e.g. the `apsp` phase of
++  `854.graph500_s`, a streaming Floyd-Warshall loop),
++* gather loops whose working set fits in the cache and whose iterations are
++  independent enough for the out-of-order core to hide the latency anyway
++  (`816.nab_s`: prefetches are inserted, the runtime does not change),
++* workloads whose hot loops are too short to amortize the prefetch distance,
++* binaries without a profile.
++
++## Limitations
++
++* The scratch register must be dead at the insertion point. In loops with high
++  register pressure or with secondary entry points (which make BOLT's liveness
++  analysis conservative) no register may be free, and the transformation is
++  skipped. This is why the shared index is not always used.
++* Only single-exit loops with one induction variable and a compile-time step
++  are supported.
++* The transformation is not applied to functions with exception handling
++  ranges, or to functions whose control flow BOLT cannot model statically
++  (`BinaryFunction::isSimple()` is false, e.g. unresolved indirect jumps).
++* The prefetch distance is a compile-time constant for the whole binary. It
++  should be chosen according to the latency that has to be hidden, which
++  depends on the size of the data structures; 8 works well for working sets
++  around the size of the last-level cache.
+diff --git a/bolt/docs/index.rst b/bolt/docs/index.rst
+index bbbca8130..d0512e2f0 100644
+--- a/bolt/docs/index.rst
++++ b/bolt/docs/index.rst
+@@ -43,4 +43,5 @@ Design Documentation
+    BAT
+    BinaryAnalysis
+    PointerAuthDesign
++   PrefetchInsertion
+    RuntimeLibrary
+diff --git a/bolt/include/bolt/Core/MCPlusBuilder.h b/bolt/include/bolt/Core/MCPlusBuilder.h
+index aae520d5a..da22f6fc7 100644
+--- a/bolt/include/bolt/Core/MCPlusBuilder.h
++++ b/bolt/include/bolt/Core/MCPlusBuilder.h
+@@ -2033,6 +2033,71 @@ public:
+     llvm_unreachable("not implemented");
+   }
+ 
++  /// Return true if the target supports software data prefetch instructions
++  /// (e.g. PREFETCHT0 on X86).
++  virtual bool supportsDataPrefetch() const { return false; }
++
++  /// Create a data prefetch instruction for the cache line accessed by
++  /// \p LoadInst, but using \p Reg as the "variable" register of the memory
++  /// operand, i.e. the index register if the operand has one, otherwise the
++  /// base register. The low-level address computation (displacement, scale,
++  /// segment, relocations) is copied from \p LoadInst.
++  virtual bool createPrefetchFromLoad(MCInst &Prefetch, const MCInst &LoadInst,
++                                      MCPhysReg Reg) const {
++    return false;
++  }
++
++  /// Replace the "variable" register of the memory operand of \p Inst, i.e.
++  /// the index register if the operand has one, otherwise the base register,
++  /// with \p Reg. Return false if the operand could not be adjusted.
++  virtual bool replaceMemOperandVariableReg(MCInst &Inst, MCPhysReg Reg) const {
++    return false;
++  }
++
++  /// If \p Inst updates \p Reg by adding a compile-time constant, return true
++  /// and set \p Step to the value of the increment (can be negative).
++  virtual bool getInductionStep(const MCInst &Inst, MCPhysReg Reg,
++                                int64_t &Step) const {
++    return false;
++  }
++
++  /// Create "Dst = Src + Imm" without modifying the flags register.
++  virtual void createAddImmNoFlags(MCInst &Inst, MCPhysReg Dst, MCPhysReg Src,
++                                   int64_t Imm) const {
++    llvm_unreachable("not implemented");
++  }
++
++  /// Create a comparison of \p A against \p B (or immediate \p Imm when
++  /// \p IsImm is set), setting the flags register to the result of A - B.
++  virtual void createCompare(MCInst &Inst, MCPhysReg A, MCPhysReg B,
++                             bool IsImm = false, int64_t Imm = 0) const {
++    llvm_unreachable("not implemented");
++  }
++
++  /// Create "if (Dst >= Src) Dst = Src" using an unsigned comparison.
++  virtual void createCondMoveAboveEqual(MCInst &Inst, MCPhysReg Dst,
++                                        MCPhysReg Src) const {
++    llvm_unreachable("not implemented");
++  }
++
++  /// Analyze a loop exit test. \p Cmp compares \p IVReg against a register or
++  /// an immediate, and \p Branch is the conditional branch that consumes the
++  /// result of \p Cmp. If \p ExitsOnTrue is true, the branch exits the loop
++  /// when the condition holds, otherwise the fall-through path exits the loop.
++  ///
++  /// On success, return true and describe the upper bound that is guaranteed
++  /// to hold on the (non-exiting) loop body path:
++  ///   IsStrict == true:   IVReg <  Bound
++  ///   IsStrict == false:  IVReg <= Bound
++  /// The bound is either a register (BoundReg) or an immediate (BoundImm),
++  /// with BoundReg set to NoRegister in the latter case.
++  virtual bool getLoopUpperBound(const MCInst &Cmp, const MCInst &Branch,
++                                 MCPhysReg IVReg, bool ExitsOnTrue,
++                                 MCPhysReg &BoundReg, int64_t &BoundImm,
++                                 bool &IsStrict) const {
++    return false;
++  }
++
+   /// Create a fragment of code (sequence of instructions) that load a 32-bit
+   /// address from memory, zero-extends it to 64 and jump to it (indirect jump).
+   virtual void
+diff --git a/bolt/include/bolt/Passes/PrefetchInsertion.h b/bolt/include/bolt/Passes/PrefetchInsertion.h
+new file mode 100644
+index 000000000..36197b96e
+--- /dev/null
++++ b/bolt/include/bolt/Passes/PrefetchInsertion.h
+@@ -0,0 +1,76 @@
++//===- bolt/Passes/PrefetchInsertion.h --------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Profile-guided insertion of software data prefetches for indirect (gather)
++// loads in hot loops.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_PREFETCH_INSERTION_H
++#define BOLT_PASSES_PREFETCH_INSERTION_H
++
++#include "bolt/Passes/BinaryPasses.h"
++
++namespace llvm {
++namespace bolt {
++
++class BinaryLoop;
++
++/// This pass inserts software data prefetch instructions (PREFETCHT0 on X86)
++/// for "gather" loads, i.e. loads whose address is computed from a value that
++/// itself was loaded from memory within the same loop. The classical example
++/// is an indexed access in a loop:
++///
++///   for (i = 0; i < n; ++i) {
++///     j = index[i];        // source load, address depends on the induction
++///     sum += data[j];      // gather load, random address
++///   }
++///
++/// The addresses accessed by the gather load are not predictable by hardware
++/// prefetchers. The pass issues a prefetch for iteration i + D while executing
++/// iteration i by duplicating the address computation of the source load with
++/// the induction variable advanced by D * step. The duplicated load is bounded
++/// by the loop's own upper bound (the limit from the loop exit test), which
++/// makes it safe to execute within the loop body. Prefetches are hints and
++/// cannot fault.
++///
++/// All loops of a function are considered, including loops nested inside other
++/// loops, and a basic block may contain several source loads. A gather access
++/// is any access whose variable address register is the value produced by the
++/// source load, either used directly or materialized by an LEA. Source loads
++/// of the same block that share the induction variable, the step and the loop
++/// bound reuse a single advanced index.
++///
++/// The transformation is deliberately conservative: it only fires when the
++/// loop has a single, simple induction variable with a compile-time step, an
++/// invertible upper bound test, and scratch registers that are free at the
++/// insertion point.
++class PrefetchInsertion : public BinaryFunctionPass {
++public:
++  explicit PrefetchInsertion(const cl::opt<bool> &PrintPass)
++      : BinaryFunctionPass(PrintPass) {}
++
++  const char *getName() const override { return "prefetch-insertion"; }
++  bool shouldPrint(const BinaryFunction &BF) const override {
++    return BinaryFunctionPass::shouldPrint(BF) && Modified.count(&BF) > 0;
++  }
++  Error runOnFunctions(BinaryContext &BC) override;
++
++private:
++  /// Functions modified by the pass (for -print-prefetch).
++  DenseSet<const BinaryFunction *> Modified;
++
++  /// Insert prefetches in one function. Return the number of inserted
++  /// prefetch instructions.
++  unsigned runOnFunction(BinaryFunction &BF, class RegAnalysis &RA);
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/include/bolt/Utils/CommandLineOpts.h b/bolt/include/bolt/Utils/CommandLineOpts.h
+index e11b18d34..ce6a62427 100644
+--- a/bolt/include/bolt/Utils/CommandLineOpts.h
++++ b/bolt/include/bolt/Utils/CommandLineOpts.h
+@@ -29,6 +29,16 @@ enum HeatmapModeKind {
+   HM_Optional   // perf2bolt --heatmap
+ };
+ 
++/// Strategy used by the software data prefetch insertion pass.
++enum PrefetchInsertionKind : char {
++  /// Do not insert prefetches.
++  PF_None = 0,
++  /// Insert prefetches in hot loops selected by the branch profile.
++  PF_Hot,
++  /// Only insert prefetches for gather loads seen in the memory profile.
++  PF_Profile
++};
++
+ /// Strategy used to partition blocks into fragments.
+ enum SplitFunctionsStrategy : char {
+   /// Split each function into a hot and cold fragment using profiling
+diff --git a/bolt/lib/Passes/CMakeLists.txt b/bolt/lib/Passes/CMakeLists.txt
+index ec012f05c..25131777c 100644
+--- a/bolt/lib/Passes/CMakeLists.txt
++++ b/bolt/lib/Passes/CMakeLists.txt
+@@ -27,6 +27,7 @@ add_llvm_library(LLVMBOLTPasses
+   PAuthGadgetScanner.cpp
+   PettisAndHansen.cpp
+   PLTCall.cpp
++  PrefetchInsertion.cpp
+   PointerAuthCFIAnalyzer.cpp
+   PointerAuthCFIFixup.cpp
+   ProfileQualityStats.cpp
+diff --git a/bolt/lib/Passes/PrefetchInsertion.cpp b/bolt/lib/Passes/PrefetchInsertion.cpp
+new file mode 100644
+index 000000000..6ba7bf741
+--- /dev/null
++++ b/bolt/lib/Passes/PrefetchInsertion.cpp
+@@ -0,0 +1,966 @@
++//===- bolt/Passes/PrefetchInsertion.cpp ----------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Profile-guided insertion of software data prefetches for gather loads.
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/PrefetchInsertion.h"
++#include "bolt/Core/BinaryData.h"
++#include "bolt/Core/BinaryFunctionCallGraph.h"
++#include "bolt/Core/BinaryLoop.h"
++#include "bolt/Core/MCPlusBuilder.h"
++#include "bolt/Passes/DataflowInfoManager.h"
++#include "bolt/Passes/RegAnalysis.h"
++#include "bolt/Utils/CommandLineOpts.h"
++#include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/Support/CommandLine.h"
++
++#define DEBUG_TYPE "prefetch"
++
++using namespace llvm;
++using namespace bolt;
++
++namespace opts {
++
++extern cl::OptionCategory BoltOptCategory;
++extern cl::opt<unsigned> Verbosity;
++
++cl::opt<bool>
++    PrintPrefetch("print-prefetch",
++                  cl::desc("print functions after prefetch insertion"),
++                  cl::Hidden, cl::cat(BoltOptCategory));
++
++cl::opt<PrefetchInsertionKind> PrefetchInsertionMode(
++    "prefetch-insertion",
++    cl::desc("insert software data prefetches for gather loads in hot loops"),
++    cl::init(PF_None), cl::cat(BoltOptCategory),
++    cl::values(
++        clEnumValN(PF_None, "none", "do not insert prefetches"),
++        clEnumValN(PF_Hot, "hot",
++                   "insert prefetches in hot loops selected by the branch "
++                   "profile"),
++        clEnumValN(
++            PF_Profile, "profile",
++            "insert prefetches only for gather loads that were "
++            "observed in the memory profile (see --parse-mem-profile)")));
++
++static cl::opt<unsigned>
++    PrefetchDistance("prefetch-distance",
++                     cl::desc("number of loop iterations to prefetch ahead"),
++                     cl::init(8), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> PrefetchMinCount(
++    "prefetch-min-count",
++    cl::desc("minimum loop back-edge execution count to consider the loop hot"),
++    cl::init(1000), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> PrefetchMinMemCount(
++    "prefetch-min-mem-count",
++    cl::desc("minimum memory profile sample count for a gather load to be "
++             "considered in 'profile' mode"),
++    cl::init(1), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> PrefetchMaxPerSource(
++    "prefetch-max-per-source",
++    cl::desc("maximum number of prefetches inserted per source load"),
++    cl::init(2), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> PrefetchMaxPerBlock(
++    "prefetch-max-per-block",
++    cl::desc("maximum number of source loads handled per basic block"),
++    cl::init(4), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> PrefetchMaxPerFunction(
++    "prefetch-max-per-function",
++    cl::desc("maximum number of prefetches inserted per function"), cl::init(8),
++    cl::cat(BoltOptCategory));
++
++static cl::opt<bool> PrefetchNestedLoops(
++    "prefetch-nested-loops",
++    cl::desc("also consider loops nested inside other loops (the inner loops "
++             "usually contain the actual memory accesses)"),
++    cl::init(true), cl::cat(BoltOptCategory));
++
++static cl::opt<bool> PrefetchIndirectIndex(
++    "prefetch-indirect-index",
++    cl::desc("prefetch accesses whose address register is materialized by an "
++             "LEA from the value of the source load"),
++    cl::init(true), cl::cat(BoltOptCategory));
++
++} // namespace opts
++
++namespace llvm {
++namespace bolt {
++
++namespace {
++
++/// Description of the upper bound of an induction variable.
++struct InductionBound {
++  MCPhysReg Reg{0};
++  int64_t Imm{0};
++  bool IsImm{false};
++  bool IsStrict{true};
++};
++
++/// Information about a simple induction variable of a loop.
++struct InductionInfo {
++  MCPhysReg Reg{0};
++  int64_t Step{0};
++};
++
++/// A memory access whose address depends on the value produced by a source
++/// load. \p Template is the instruction whose memory operand encodes the
++/// address expression: either the access itself (the loaded value is used
++/// directly as the variable part of the address) or an LEA that materialized
++/// the address register.
++struct GatherAccess {
++  const MCInst *Template{nullptr};
++  const MCInst *Access{nullptr};
++  const BinaryBasicBlock *BB{nullptr};
++};
++
++/// The advanced induction variable computed for a basic block. Source loads
++/// that share the same induction variable, step and loop bound reuse it
++/// instead of recomputing (and re-clamping) it.
++struct SharedIndex {
++  MCPhysReg IVReg{0};
++  MCPhysReg BoundReg{0};
++  int64_t BoundImm{0};
++  int64_t Step{0};
++  bool BoundIsImm{false};
++  /// Register holding IV + PrefetchDistance * Step.
++  MCPhysReg IndexReg{0};
++  /// Position of the source load the index was computed for.
++  unsigned SrcPos{0};
++};
++
++/// Return true if \p Inst is a plain memory load with a register destination
++/// and set \p Dst to the destination register.
++bool isPlainLoad(BinaryContext &BC, const MCInst &Inst, MCPhysReg &Dst) {
++  const MCInstrDesc &Desc = BC.MII->get(Inst.getOpcode());
++  if (!Desc.mayLoad() || Desc.mayStore())
++    return false;
++  if (MCPlus::getNumPrimeOperands(Inst) < 2 || !Inst.getOperand(0).isReg())
++    return false;
++  Dst = Inst.getOperand(0).getReg();
++  if (!Dst)
++    return false;
++  // Restrict to MOV-style loads so that operand 0 is the only output.
++  return BC.MII->getName(Inst.getOpcode()).starts_with("MOV");
++}
++
++/// Return true if \p Reg may have been written by \p Inst.
++bool isWrittenBy(BinaryContext &BC, const MCInst &Inst, MCPhysReg Reg) {
++  return BC.MIB->hasDefOfPhysReg(Inst, Reg);
++}
++
++/// Overwrite \p LoopWritten with the set of registers written by any
++/// instruction of \p Loop. The loops of a function are unrelated: the result
++/// must not accumulate the registers of the loops planned before.
++void computeLoopWrittenRegs(BinaryContext &BC, BinaryLoop &Loop,
++                            BitVector &LoopWritten) {
++  BitVector Written(BC.MRI->getNumRegs(), false);
++  LoopWritten.reset();
++  for (BinaryBasicBlock *BB : Loop.blocks()) {
++    for (const MCInst &Inst : *BB) {
++      Written.reset();
++      BC.MIB->getWrittenRegs(Inst, Written);
++      LoopWritten |= Written;
++    }
++  }
++}
++
++/// Return true if \p Reg is invariant within \p Loop.
++bool isLoopInvariant(BinaryContext &BC, MCPhysReg Reg,
++                     const BitVector &LoopWritten) {
++  if (!Reg || Reg == BC.MRI->getProgramCounter())
++    return true;
++  const BitVector &Aliases = BC.MIB->getAliases(Reg);
++  return !LoopWritten.anyCommon(Aliases);
++}
++
++/// Return true if a load into \p ValReg produces the value that the address
++/// register \p AddrReg holds. Besides the trivial case of both being the same
++/// register, this covers a 32-bit load into a sub-register of a 64-bit address
++/// register: a 32-bit load zero-extends, so the address register holds exactly
++/// the loaded value. Smaller sub-registers (8/16 bits) are rejected because
++/// they leave the upper bits of the address register untouched.
++bool isSameValue(BinaryContext &BC, MCPhysReg AddrReg, MCPhysReg ValReg) {
++  if (AddrReg == ValReg)
++    return true;
++  if (BC.MIB->getRegSize(ValReg) != 4)
++    return false;
++  return BC.MIB->getAliases(AddrReg).test(ValReg);
++}
++
++/// Return true if \p Inst accesses memory through an address expression in
++/// which \p Reg is the only variable part and that can be re-issued with a
++/// different value of \p Reg. This is the case when \p Reg is the (scaled)
++/// index register, or when it is the base register and there is no index
++/// register. Note that MCPlusBuilder::createPrefetchFromLoad() rewrites the
++/// index register if present and the base register otherwise, hence the
++/// restriction on the base form.
++bool matchVariableOperand(BinaryContext &BC, const MCInst &Inst, MCPhysReg Reg,
++                          const BitVector &LoopWritten) {
++  const std::optional<MCPlusBuilder::X86MemOperand> MO =
++      BC.MIB->evaluateX86MemoryOperand(Inst);
++  if (!MO || MO->SegRegNum)
++    return false;
++  if (isSameValue(BC, MO->IndexRegNum, Reg))
++    return isLoopInvariant(BC, MO->BaseRegNum, LoopWritten);
++  if (isSameValue(BC, MO->BaseRegNum, Reg) && !MO->IndexRegNum)
++    return true;
++  return false;
++}
++
++/// Return the general purpose registers that are dead at \p LiveIn and can be
++/// used as scratch registers, in increasing register order.
++SmallVector<MCPhysReg, 8> getScratchRegs(BinaryContext &BC,
++                                         const BitVector &LiveIn) {
++  BitVector GPRegs(BC.MRI->getNumRegs(), false);
++  BC.MIB->getGPRegs(GPRegs, /*IncludeAlias=*/false);
++  BitVector Dead = LiveIn;
++  Dead.flip();
++  Dead &= GPRegs;
++  // Registers like RBP are deliberately not used: they may be reserved by the
++  // frame or by CFI that the dataflow analysis does not model.
++  BC.MIB->removeNonScavengeableRegs(Dead);
++  SmallVector<MCPhysReg, 8> Regs;
++  for (MCPhysReg Reg : Dead.set_bits())
++    Regs.push_back(Reg);
++  return Regs;
++}
++
++/// Return true if any instruction of \p BB in the range (\p From, \p To) may
++/// write \p Reg.
++bool hasDefBetween(BinaryContext &BC, BinaryBasicBlock &BB, unsigned From,
++                   unsigned To, MCPhysReg Reg) {
++  for (unsigned I = From + 1; I < To; ++I)
++    if (isWrittenBy(BC, BB.getInstructionAtIndex(I), Reg))
++      return true;
++  return false;
++}
++
++/// If \p Access loads from an address register that was materialized by an LEA
++/// earlier in \p BB and the LEA depends on \p Reg, return the LEA. The memory
++/// operand of the LEA then describes the full address expression and can be
++/// used as a prefetch template.
++const MCInst *findAddressMaterializer(BinaryContext &BC, BinaryBasicBlock &BB,
++                                      const MCInst &Access, MCPhysReg Reg,
++                                      const BitVector &LoopWritten) {
++  const std::optional<MCPlusBuilder::X86MemOperand> MO =
++      BC.MIB->evaluateX86MemoryOperand(Access);
++  if (!MO || MO->SegRegNum || MO->DispImm != 0 || MO->DispExpr)
++    return nullptr;
++  // Only the plain `mov (%tmp), %dst` form: the whole address is in %tmp.
++  if (MO->IndexRegNum || !MO->BaseRegNum)
++    return nullptr;
++  const MCPhysReg AddrReg = MO->BaseRegNum;
++  if (isSameValue(BC, AddrReg, Reg) || AddrReg == BC.MRI->getProgramCounter())
++    return nullptr;
++
++  // Find the last definition of the address register before the access.
++  const MCInst *Def = nullptr;
++  for (const MCInst &Cur : BB) {
++    if (&Cur == &Access)
++      break;
++    if (isWrittenBy(BC, Cur, AddrReg))
++      Def = &Cur;
++  }
++  if (!Def)
++    return nullptr;
++  if (!BC.MII->getName(Def->getOpcode()).starts_with("LEA"))
++    return nullptr;
++  if (MCPlus::getNumPrimeOperands(*Def) < 2 || !Def->getOperand(0).isReg() ||
++      Def->getOperand(0).getReg() != AddrReg)
++    return nullptr;
++  if (!matchVariableOperand(BC, *Def, Reg, LoopWritten))
++    return nullptr;
++  return Def;
++}
++
++/// Identify the induction variable among the registers used by the memory
++/// operand of \p Src. The other register of the operand has to be loop
++/// invariant. Return false if no suitable induction variable is found.
++bool findInductionVariable(
++    BinaryContext &BC, BinaryLoop &Loop, const MCInst &Src,
++    const BitVector &LoopWritten, InductionInfo &II,
++    SmallVectorImpl<std::pair<const MCInst *, BinaryBasicBlock *>> &Writers) {
++  const std::optional<MCPlusBuilder::X86MemOperand> MO =
++      BC.MIB->evaluateX86MemoryOperand(Src);
++  if (!MO)
++    return false;
++
++  // Prefer the index register, then the base register.
++  for (MCPhysReg Candidate : {MO->IndexRegNum, MO->BaseRegNum}) {
++    if (!Candidate || Candidate == BC.MRI->getProgramCounter())
++      continue;
++    const MCPhysReg Other =
++        (Candidate == MO->IndexRegNum) ? MO->BaseRegNum : MO->IndexRegNum;
++    if (!isLoopInvariant(BC, Other, LoopWritten))
++      continue;
++    // The candidate has to be the only variable part of the address so that
++    // the address can be recomputed from the advanced induction variable.
++    if (Candidate == MO->BaseRegNum && MO->IndexRegNum)
++      continue;
++
++    // All writers of the register inside the loop have to be induction
++    // updates with the same (positive) step. This permits loops with several
++    // increments on different paths (e.g. early exits), while guaranteeing
++    // that the register advances by a constant amount per iteration.
++    Writers.clear();
++    for (BinaryBasicBlock *WBB : Loop.blocks())
++      for (const MCInst &Inst : *WBB)
++        if (isWrittenBy(BC, Inst, Candidate))
++          Writers.emplace_back(&Inst, WBB);
++    if (Writers.empty())
++      continue;
++
++    int64_t Step = 0;
++    bool Ok = true;
++    for (auto &WriterEntry : Writers) {
++      const MCInst *Writer = WriterEntry.first;
++      int64_t WriterStep = 0;
++      if (!BC.MIB->getInductionStep(*Writer, Candidate, WriterStep) ||
++          WriterStep <= 0) {
++        Ok = false;
++        break;
++      }
++      if (Step == 0)
++        Step = WriterStep;
++      else if (Step != WriterStep) {
++        Ok = false;
++        break;
++      }
++    }
++    if (!Ok)
++      continue;
++
++    II.Reg = Candidate;
++    II.Step = Step;
++    return true;
++  }
++  return false;
++}
++
++/// Look for the loop exit test that bounds \p IVReg from above. The bound
++/// register has to be loop invariant. On success, fill \p Bound and return
++/// true.
++///
++/// Note that the bound is only used to decide whether a prefetched index is
++/// still inside the index range of the loop. For that reason the test does not
++/// have to dominate the insertion point (the loop can be bottom-tested). We
++/// require a single exit test involving the induction variable so that the
++/// bound is unambiguous.
++bool findLoopBound(BinaryContext &BC, BinaryLoop &Loop, MCPhysReg IVReg,
++                   const BitVector &LoopWritten, InductionBound &Bound) {
++  bool Found = false;
++  for (BinaryBasicBlock *BB : Loop.blocks()) {
++    MCInst *Term = BB->getLastNonPseudoInstr();
++    if (!Term || !BC.MIB->isConditionalBranch(*Term))
++      continue;
++
++    BinaryBasicBlock *TSucc = BB->getConditionalSuccessor(true);
++    BinaryBasicBlock *FSucc = BB->getConditionalSuccessor(false);
++    if (!TSucc || !FSucc)
++      continue;
++
++    // The test has to have exactly one successor inside the loop (the body
++    // path) and one outside (the exit path).
++    bool ExitsOnTrue;
++    if (!Loop.contains(TSucc) && Loop.contains(FSucc))
++      ExitsOnTrue = true;
++    else if (Loop.contains(TSucc) && !Loop.contains(FSucc))
++      ExitsOnTrue = false;
++    else
++      continue;
++
++    // The compare has to be the non-pseudo instruction immediately preceding
++    // the terminator.
++    const unsigned TermIdx = static_cast<unsigned>(Term - &*BB->begin());
++    const MCInst *Cmp = nullptr;
++    for (int I = static_cast<int>(TermIdx) - 1; I >= 0; --I) {
++      const MCInst &Cur = BB->getInstructionAtIndex(I);
++      if (BC.MIB->isPseudo(Cur))
++        continue;
++      Cmp = &Cur;
++      break;
++    }
++    if (!Cmp)
++      continue;
++
++    MCPhysReg BoundReg = 0;
++    int64_t BoundImm = 0;
++    bool IsStrict = true;
++    if (!BC.MIB->getLoopUpperBound(*Cmp, *Term, IVReg, ExitsOnTrue, BoundReg,
++                                   BoundImm, IsStrict))
++      continue;
++
++    // The bound has to be loop invariant.
++    if (BoundReg && !isLoopInvariant(BC, BoundReg, LoopWritten))
++      continue;
++
++    // Reject ambiguous cases: a second exit test with a different bound.
++    if (Found) {
++      if (Bound.Reg != BoundReg || Bound.Imm != BoundImm ||
++          Bound.IsStrict != IsStrict)
++        return false;
++      continue;
++    }
++    Bound.Reg = BoundReg;
++    Bound.Imm = BoundImm;
++    Bound.IsImm = (BoundReg == 0);
++    Bound.IsStrict = IsStrict;
++    Found = true;
++  }
++  return Found;
++}
++
++/// Return the total number of memory profile samples for \p Inst, or 0 if
++/// there is no memory profile attached to it.
++uint64_t getMemProfileCount(BinaryContext &BC, const MCInst &Inst) {
++  auto Profile = BC.MIB->tryGetAnnotationAs<MemoryAccessProfile>(
++      Inst, "MemoryAccessProfile");
++  if (!Profile)
++    return 0;
++  uint64_t Total = 0;
++  for (const AddressAccess &Access : Profile->AddressAccessInfo)
++    Total += Access.Count;
++  return Total;
++}
++
++/// Collect all loops of \p LI, including the ones nested inside other loops.
++void collectLoops(const BinaryLoopInfo &LI,
++                  SmallVectorImpl<BinaryLoop *> &Loops) {
++  for (BinaryLoop *Outer : LI) {
++    SmallVector<BinaryLoop *, 8> Stack{Outer};
++    while (!Stack.empty()) {
++      BinaryLoop *L = Stack.pop_back_val();
++      Loops.push_back(L);
++      for (BinaryLoop *Sub : *L)
++        Stack.push_back(Sub);
++    }
++  }
++}
++
++/// Return true if the back-edge profile of \p Loop is good enough.
++bool isHotLoop(const BinaryLoop &Loop) {
++  if (Loop.TotalBackEdgeCount == BinaryBasicBlock::COUNT_NO_PROFILE)
++    return false;
++  return Loop.TotalBackEdgeCount >= opts::PrefetchMinCount;
++}
++
++/// Collect the loops of \p BF that are worth prefetching into \p Loops,
++/// hottest first. Nested loops are included when enabled: the inner ones
++/// usually contain the actual memory accesses while their parent loop is
++/// executed only a few times.
++void collectHotLoops(BinaryFunction &BF, SmallVectorImpl<BinaryLoop *> &Loops) {
++  if (opts::PrefetchNestedLoops)
++    collectLoops(BF.getLoopInfo(), Loops);
++  else
++    for (BinaryLoop *L : BF.getLoopInfo())
++      Loops.push_back(L);
++
++  llvm::erase_if(Loops, [](const BinaryLoop *L) { return !isHotLoop(*L); });
++  llvm::sort(Loops, [](const BinaryLoop *A, const BinaryLoop *B) {
++    return A->TotalBackEdgeCount > B->TotalBackEdgeCount;
++  });
++}
++
++/// Return true if \p BF is a function this pass can handle. Log the reason for
++/// rejecting the function in debug builds.
++bool isCandidateFunction(const BinaryFunction &BF) {
++  if (BF.size() == 0 || !BF.hasValidProfile()) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: skip " << BF.getPrintName()
++                      << " (no profile or empty)\n");
++    return false;
++  }
++  // Prefetch insertion does not update exception handling metadata.
++  if (BF.hasEHRanges())
++    return false;
++  if (!BF.isSimple()) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: skip " << BF.getPrintName()
++                      << " (not simple)\n");
++    return false;
++  }
++  return true;
++}
++
++/// The instructions inserted for one source load. Plans are collected first and
++/// applied at the end: inserting instructions invalidates the program points
++/// the liveness analysis is keyed on, so the analysis has to stay untouched
++/// while planning.
++struct InsertionPlan {
++  BinaryBasicBlock *BB{nullptr};
++  unsigned SrcPos{0};
++  InstructionListType Seq;
++  unsigned NumPrefetches{0};
++};
++
++/// Registers used by the sequence inserted for one source load. \p IndexReg
++/// holds the advanced induction variable, \p ValReg the duplicated value of the
++/// source load. Keeping the two apart costs an additional register, but allows
++/// the index to be reused by the following source loads of the block.
++struct ScratchRegs {
++  MCPhysReg IndexReg{0};
++  MCPhysReg ValReg{0};
++  /// True if \p IndexReg was computed and clamped for an earlier source load of
++  /// the same block.
++  bool ReuseIndex{false};
++};
++
++/// Return true if every writer of the induction variable is either in another
++/// block dominated by \p BB or later in \p BB than \p SrcPos. In that case the
++/// register still holds the value of the current iteration at the insertion
++/// point, as the prefetch distance requires.
++bool areUpdatesAfterSource(
++    BinaryFunction &BF, BinaryBasicBlock &BB, unsigned SrcPos,
++    ArrayRef<std::pair<const MCInst *, BinaryBasicBlock *>> Writers) {
++  for (const auto &WriterEntry : Writers) {
++    const MCInst *Writer = WriterEntry.first;
++    BinaryBasicBlock *WBB = WriterEntry.second;
++    if (WBB != &BB) {
++      if (!BF.getDomTree().dominates(&BB, WBB))
++        return false;
++    } else if (static_cast<unsigned>(Writer - &*WBB->begin()) <= SrcPos) {
++      return false;
++    }
++  }
++  return true;
++}
++
++/// Collect the accesses of \p Loop that use the value loaded by the source load
++/// at \p SrcPos as the variable part of their address. Both direct uses of the
++/// value and addresses materialized by an LEA are supported. Accesses sharing
++/// the same address expression are collapsed, then only the
++/// --prefetch-max-per-source hottest ones are returned.
++SmallVector<GatherAccess, 4>
++collectGathers(BinaryContext &BC, BinaryFunction &BF, BinaryLoop &Loop,
++               BinaryBasicBlock &BB, unsigned SrcPos, MCPhysReg SrcDst,
++               const BitVector &LoopWritten) {
++  SmallVector<GatherAccess, 4> Gathers;
++  SmallVector<std::tuple<MCPhysReg, MCPhysReg, int64_t, int64_t>, 4>
++      SeenAddresses;
++  for (BinaryBasicBlock *GBB : Loop.blocks()) {
++    for (MCInst &Inst : *GBB) {
++      const MCInstrDesc &Desc = BC.MII->get(Inst.getOpcode());
++      if (!Desc.mayLoad() || BC.MIB->isPseudo(Inst))
++        continue;
++      if (GBB == &BB && static_cast<unsigned>(&Inst - &*GBB->begin()) <= SrcPos)
++        continue;
++      // The source load has to be executed before the gather access in every
++      // iteration, so that the prefetched address corresponds to the value the
++      // access will use.
++      if (GBB != &BB && !BF.getDomTree().dominates(&BB, GBB))
++        continue;
++      if (opts::PrefetchInsertionMode == opts::PF_Profile &&
++          getMemProfileCount(BC, Inst) < opts::PrefetchMinMemCount)
++        continue;
++
++      const MCInst *Template = nullptr;
++      if (matchVariableOperand(BC, Inst, SrcDst, LoopWritten)) {
++        Template = &Inst;
++      } else if (opts::PrefetchIndirectIndex) {
++        // The LEA that materializes the address has to be in the same block as
++        // the access, but not necessarily in the block of the source load.
++        Template = findAddressMaterializer(BC, *GBB, Inst, SrcDst, LoopWritten);
++      }
++      if (!Template)
++        continue;
++
++      // Several accesses can share the same address expression, e.g. when the
++      // loaded value is compared to two different arrays. Issue a single
++      // prefetch per distinct address.
++      const std::optional<MCPlusBuilder::X86MemOperand> TMO =
++          BC.MIB->evaluateX86MemoryOperand(*Template);
++      if (!TMO)
++        continue;
++      const bool IdxIsValue = isSameValue(BC, TMO->IndexRegNum, SrcDst);
++      const bool BaseIsValue = isSameValue(BC, TMO->BaseRegNum, SrcDst);
++      const auto Key =
++          std::make_tuple((MCPhysReg)(IdxIsValue ? 0 : TMO->IndexRegNum),
++                          (MCPhysReg)(BaseIsValue ? 0 : TMO->BaseRegNum),
++                          IdxIsValue ? TMO->ScaleImm : 1, TMO->DispImm);
++      if (llvm::is_contained(SeenAddresses, Key))
++        continue;
++      SeenAddresses.push_back(Key);
++      Gathers.push_back({Template, &Inst, GBB});
++    }
++  }
++  // Prefer the hottest gather loads.
++  if (Gathers.size() > opts::PrefetchMaxPerSource) {
++    llvm::stable_sort(Gathers, [](const GatherAccess &A,
++                                  const GatherAccess &B) {
++      return A.BB->getKnownExecutionCount() > B.BB->getKnownExecutionCount();
++    });
++    Gathers.resize(opts::PrefetchMaxPerSource);
++  }
++  return Gathers;
++}
++
++/// Return true if the index computed for an earlier source load of the same
++/// block can be reused for the source load at \p SrcPos: it has to be derived
++/// from the same induction variable, step and bound, no instruction in between
++/// may overwrite it, and it has to be dead after the source load.
++bool canReuseSharedIndex(BinaryContext &BC, BinaryBasicBlock &BB,
++                         unsigned SrcPos, const SharedIndex &Shared,
++                         const InductionInfo &II, const InductionBound &Bound,
++                         const BitVector &LiveOut,
++                         ArrayRef<MCPhysReg> Scratch) {
++  if (Shared.IVReg != II.Reg || Shared.Step != II.Step ||
++      Shared.BoundReg != Bound.Reg || Shared.BoundImm != Bound.Imm ||
++      Shared.BoundIsImm != Bound.IsImm)
++    return false;
++  if (LiveOut.test(Shared.IndexReg))
++    return false;
++  if (Scratch.size() < 2 || !llvm::is_contained(Scratch, Shared.IndexReg))
++    return false;
++  return !hasDefBetween(BC, BB, Shared.SrcPos, SrcPos, Shared.IndexReg);
++}
++
++/// Select the registers for the sequence inserted after the source load. A
++/// shared index is kept when one is available, otherwise the index is
++/// recomputed (and re-clamped); with a single dead register the duplicated load
++/// overwrites the index, which is then recomputed for every source load.
++ScratchRegs selectScratchRegs(ArrayRef<MCPhysReg> Scratch,
++                              std::optional<MCPhysReg> SharedIndexReg) {
++  ScratchRegs Regs;
++  if (SharedIndexReg) {
++    Regs.ReuseIndex = true;
++    Regs.IndexReg = *SharedIndexReg;
++    Regs.ValReg = Scratch[0] == Regs.IndexReg ? Scratch[1] : Scratch[0];
++    return Regs;
++  }
++  Regs.IndexReg = Scratch[0];
++  Regs.ValReg = Scratch.size() > 1 ? Scratch[1] : Regs.IndexReg;
++  return Regs;
++}
++
++/// Build the sequence inserted after the source load:
++///   lea   D*Step(IV), IndexReg
++///   cmp   Bound, IndexReg           ; or cmp $Imm, IndexReg
++///   cmovae IV, IndexReg             ; clamp to the current index
++///   mov   Src_mem(..., IndexReg), ValReg
++///   prefetcht0 Gather_mem(..., ValReg)
++/// The first three instructions are omitted when the block already computed the
++/// same index. Return the number of prefetch instructions appended to \p Seq,
++/// or 0 if the sequence cannot be built.
++unsigned buildInsertionSequence(BinaryContext &BC, const MCInst &SrcInst,
++                                const InductionInfo &II,
++                                const InductionBound &Bound,
++                                ArrayRef<GatherAccess> Gathers,
++                                const ScratchRegs &Regs,
++                                InstructionListType &Seq) {
++  MCInst NewInst;
++  if (!Regs.ReuseIndex) {
++    const int64_t Delta =
++        static_cast<int64_t>(opts::PrefetchDistance) * II.Step;
++    BC.MIB->createAddImmNoFlags(NewInst, Regs.IndexReg, II.Reg, Delta);
++    Seq.emplace_back(NewInst);
++
++    // Note: the clamp is conservative for inclusive bounds (IV <= Bound): we
++    // stop prefetching already when the candidate index equals the bound. This
++    // only loses one prefetch and keeps the sequence simple.
++    BC.MIB->createCompare(NewInst, Regs.IndexReg, Bound.Reg, Bound.IsImm,
++                          Bound.Imm);
++    Seq.emplace_back(NewInst);
++
++    BC.MIB->createCondMoveAboveEqual(NewInst, Regs.IndexReg, II.Reg);
++    Seq.emplace_back(NewInst);
++  }
++
++  // Duplicate the source load, replacing the induction register with the
++  // advanced one.
++  MCInst Dup;
++  Dup.setOpcode(SrcInst.getOpcode());
++  for (unsigned Op = 0, NumOps = MCPlus::getNumPrimeOperands(SrcInst);
++       Op < NumOps; ++Op)
++    Dup.addOperand(SrcInst.getOperand(Op));
++  Dup.getOperand(0).setReg(Regs.ValReg);
++  if (!BC.MIB->replaceMemOperandVariableReg(Dup, Regs.IndexReg))
++    return 0;
++  Seq.emplace_back(Dup);
++
++  unsigned NumPrefetches = 0;
++  for (const GatherAccess &Gather : Gathers) {
++    MCInst Prefetch;
++    if (!BC.MIB->createPrefetchFromLoad(Prefetch, *Gather.Template,
++                                        Regs.ValReg))
++      continue;
++    Seq.emplace_back(Prefetch);
++    ++NumPrefetches;
++  }
++  return NumPrefetches;
++}
++
++/// Apply the plans collected for one function. Positions within a basic block
++/// stay valid as long as the instructions are inserted from the last source
++/// load to the first one.
++void applyInsertionPlans(MutableArrayRef<InsertionPlan> Plans) {
++  llvm::stable_sort(Plans, [](const InsertionPlan &A, const InsertionPlan &B) {
++    if (A.BB != B.BB)
++      return A.BB < B.BB;
++    return A.SrcPos > B.SrcPos;
++  });
++  for (InsertionPlan &Plan : Plans) {
++    auto InsertAt = std::next(Plan.BB->begin() + Plan.SrcPos);
++    for (MCInst &NewInst : reverse(Plan.Seq))
++      InsertAt = Plan.BB->insertInstruction(InsertAt, NewInst);
++  }
++}
++
++/// Collects the insertion plans of all hot loops of one function, honoring the
++/// per-function, per-basic-block and per-source-load limits. The function is
++/// never modified: see InsertionPlan.
++class PrefetchPlanner {
++public:
++  PrefetchPlanner(BinaryFunction &BF, LivenessAnalysis &LA,
++                  SmallVectorImpl<InsertionPlan> &Plans)
++      : BF(BF), BC(BF.getBinaryContext()), LA(LA),
++        FlagsReg(BC.MIB->getFlagsReg()), Plans(Plans),
++        LoopWritten(BC.MRI->getNumRegs(), false) {}
++
++  /// Plan the insertions of \p Loops, hottest loop first.
++  void planLoops(ArrayRef<BinaryLoop *> Loops);
++
++  unsigned getNumPrefetches() const { return NumPrefetches; }
++
++private:
++  /// Plan the insertions of all blocks of \p Loop.
++  void planLoop(BinaryLoop &Loop);
++
++  /// Plan the insertions of one basic block of \p CurrentLoop.
++  void planBlock(BinaryBasicBlock &BB);
++
++  /// Plan the insertion after the source load at \p SrcPos of \p BB. Return the
++  /// number of prefetches of the resulting plan, or 0 if the load is not
++  /// suitable. \p Shared is the index computed for a preceding source load of
++  /// the same block, if any.
++  unsigned planSourceLoad(BinaryBasicBlock &BB, unsigned SrcPos,
++                          std::optional<SharedIndex> &Shared);
++
++  bool limitReached() const {
++    return NumPrefetches >= opts::PrefetchMaxPerFunction;
++  }
++
++  BinaryFunction &BF;
++  BinaryContext &BC;
++  LivenessAnalysis &LA;
++  const MCPhysReg FlagsReg;
++  SmallVectorImpl<InsertionPlan> &Plans;
++  /// The loop currently being planned.
++  BinaryLoop *CurrentLoop{nullptr};
++  /// The registers written by any instruction of \p CurrentLoop.
++  BitVector LoopWritten;
++  /// The blocks already planned in the context of a hotter loop. Since the
++  /// loops are sorted by their back-edge count, inner loops are handled before
++  /// the outer loops that also contain their blocks.
++  DenseSet<BinaryBasicBlock *> Analyzed;
++  /// The number of prefetch instructions planned so far.
++  unsigned NumPrefetches{0};
++};
++
++void PrefetchPlanner::planLoops(ArrayRef<BinaryLoop *> Loops) {
++  for (BinaryLoop *Loop : Loops) {
++    if (limitReached())
++      break;
++    planLoop(*Loop);
++  }
++}
++
++void PrefetchPlanner::planLoop(BinaryLoop &Loop) {
++  CurrentLoop = &Loop;
++  computeLoopWrittenRegs(BC, Loop, LoopWritten);
++  for (BinaryBasicBlock *BB : Loop.blocks()) {
++    if (limitReached())
++      break;
++    // A basic block is only analyzed once: in the context of the hottest loop
++    // that contains it.
++    if (BB->isCold() || !Analyzed.insert(BB).second)
++      continue;
++    planBlock(*BB);
++  }
++}
++
++void PrefetchPlanner::planBlock(BinaryBasicBlock &BB) {
++  // The advanced induction variable currently available in this block.
++  std::optional<SharedIndex> Shared;
++  unsigned NumSources = 0;
++  for (unsigned Idx = 0; Idx < BB.size();) {
++    if (limitReached() || NumSources >= opts::PrefetchMaxPerBlock)
++      break;
++    const unsigned SrcPos = Idx++;
++    const unsigned Planned = planSourceLoad(BB, SrcPos, Shared);
++    if (!Planned)
++      continue;
++    NumPrefetches += Planned;
++    ++NumSources;
++  }
++}
++
++unsigned PrefetchPlanner::planSourceLoad(BinaryBasicBlock &BB, unsigned SrcPos,
++                                         std::optional<SharedIndex> &Shared) {
++  MCInst &SrcInst = BB.getInstructionAtIndex(SrcPos);
++  MCPhysReg SrcDst = 0;
++  if (!isPlainLoad(BC, SrcInst, SrcDst))
++    return 0;
++
++  // The source load has to be indexed by the loop induction variable.
++  InductionInfo II;
++  SmallVector<std::pair<const MCInst *, BinaryBasicBlock *>, 4> Writers;
++  if (!findInductionVariable(BC, *CurrentLoop, SrcInst, LoopWritten, II,
++                             Writers)) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: no induction variable at " << BB.getOffset()
++                      << "\n");
++    return 0;
++  }
++
++  // The induction variable must not be updated before the insertion point,
++  // otherwise the prefetch distance would be off.
++  if (!areUpdatesAfterSource(BF, BB, SrcPos, Writers))
++    return 0;
++
++  // Find a dominating loop exit test to bound the induction variable.
++  InductionBound Bound;
++  if (!findLoopBound(BC, *CurrentLoop, II.Reg, LoopWritten, Bound)) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: no loop bound at " << BB.getOffset()
++                      << "\n");
++    return 0;
++  }
++
++  SmallVector<GatherAccess, 4> Gathers =
++      collectGathers(BC, BF, *CurrentLoop, BB, SrcPos, SrcDst, LoopWritten);
++  if (Gathers.empty()) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: no gather access for the load at "
++                      << BB.getOffset() << "\n");
++    return 0;
++  }
++
++  // Flags must be free right after the source load.
++  const BitVector LiveOut = LA.getLiveOut(SrcInst);
++  if (LiveOut.anyCommon(BC.MIB->getAliases(FlagsReg))) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: flags are live at " << BB.getOffset()
++                      << "\n");
++    return 0;
++  }
++
++  SmallVector<MCPhysReg, 8> Scratch = getScratchRegs(BC, LiveOut);
++  llvm::erase_if(Scratch,
++                 [&](MCPhysReg Reg) { return Reg == II.Reg || Reg == SrcDst; });
++  if (Scratch.empty()) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: no scratch register at " << BB.getOffset()
++                      << "\n");
++    return 0;
++  }
++
++  // The advanced index already computed for this block can be reused.
++  std::optional<MCPhysReg> ReusedIndex;
++  if (Shared &&
++      canReuseSharedIndex(BC, BB, SrcPos, *Shared, II, Bound, LiveOut, Scratch))
++    ReusedIndex = Shared->IndexReg;
++  if (!ReusedIndex)
++    Shared.reset();
++  const ScratchRegs Regs = selectScratchRegs(Scratch, ReusedIndex);
++
++  InstructionListType Seq;
++  const unsigned PlannedPrefetches =
++      buildInsertionSequence(BC, SrcInst, II, Bound, Gathers, Regs, Seq);
++  if (!PlannedPrefetches)
++    return 0;
++
++  LLVM_DEBUG(dbgs() << "PREFETCH: inserting " << PlannedPrefetches
++                    << " prefetch(es) in " << BF.getPrintName()
++                    << " for source load at " << BB.getOffset() << " (IV step "
++                    << II.Step << ", distance " << opts::PrefetchDistance
++                    << ")\n");
++
++  // Remember the advanced index of this block for the following source loads.
++  // Only a freshly computed index that is still live after the duplicated load
++  // can be shared.
++  if (!Regs.ReuseIndex && Regs.ValReg != Regs.IndexReg)
++    Shared = SharedIndex{II.Reg,      Bound.Reg,     Bound.Imm, II.Step,
++                         Bound.IsImm, Regs.IndexReg, SrcPos};
++
++  // The sequence is inserted after the source load once all plans for this
++  // function have been collected.
++  Plans.push_back({&BB, SrcPos, std::move(Seq), PlannedPrefetches});
++  return PlannedPrefetches;
++}
++
++} // anonymous namespace
++
++unsigned PrefetchInsertion::runOnFunction(BinaryFunction &BF, RegAnalysis &RA) {
++  if (!isCandidateFunction(BF))
++    return 0;
++
++  BF.constructDomTree();
++  BF.calculateLoopInfo();
++
++  SmallVector<BinaryLoop *, 8> Loops;
++  collectHotLoops(BF, Loops);
++  if (Loops.empty()) {
++    LLVM_DEBUG(dbgs() << "PREFETCH: skip " << BF.getPrintName()
++                      << " (no hot loop)\n");
++    return 0;
++  }
++  LLVM_DEBUG(dbgs() << "PREFETCH: " << BF.getPrintName() << ": " << Loops.size()
++                    << " hot loop(s), hottest back-edge count "
++                    << Loops.front()->TotalBackEdgeCount << "\n");
++
++  DataflowInfoManager Info(BF, &RA, nullptr);
++  SmallVector<InsertionPlan, 16> Plans;
++  PrefetchPlanner Planner(BF, Info.getLivenessAnalysis(), Plans);
++  Planner.planLoops(Loops);
++  applyInsertionPlans(Plans);
++
++  const unsigned NumInserted = Planner.getNumPrefetches();
++  if (NumInserted)
++    Modified.insert(&BF);
++  return NumInserted;
++}
++
++Error PrefetchInsertion::runOnFunctions(BinaryContext &BC) {
++  if (opts::PrefetchInsertionMode == opts::PF_None)
++    return Error::success();
++
++  if (!BC.isX86()) {
++    BC.errs() << "BOLT-ERROR: " << getName() << " is supported only on X86\n";
++    return Error::success();
++  }
++  if (!BC.MIB->supportsDataPrefetch()) {
++    BC.errs() << "BOLT-WARNING: target does not support data prefetch\n";
++    return Error::success();
++  }
++
++  auto &BFs = BC.getBinaryFunctions();
++  BinaryFunctionCallGraph CG = buildCallGraph(BC);
++  RegAnalysis RA(BC, &BFs, &CG);
++
++  uint64_t NumPrefetches = 0;
++  uint64_t NumFunctions = 0;
++  for (auto &KV : BFs) {
++    BinaryFunction &BF = KV.second;
++    if (!BF.hasValidProfile() || BF.isIgnored())
++      continue;
++    const unsigned NumInserted = runOnFunction(BF, RA);
++    if (NumInserted) {
++      NumPrefetches += NumInserted;
++      ++NumFunctions;
++    }
++  }
++
++  if (opts::Verbosity >= 1 || NumPrefetches)
++    BC.outs() << "BOLT-INFO: prefetch insertion: inserted " << NumPrefetches
++              << " prefetch(es) in " << NumFunctions << " function(s)\n";
++  return Error::success();
++}
++
++} // namespace bolt
++} // namespace llvm
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 6e3022c49..fe1bcff10 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -25,6 +25,7 @@
+ #include "bolt/Passes/LoopInversionPass.h"
+ #include "bolt/Passes/MCF.h"
+ #include "bolt/Passes/PLTCall.h"
++#include "bolt/Passes/PrefetchInsertion.h"
+ #include "bolt/Passes/PatchEntries.h"
+ #include "bolt/Passes/PointerAuthCFIAnalyzer.h"
+ #include "bolt/Passes/PointerAuthCFIFixup.h"
+@@ -51,7 +52,10 @@ using namespace llvm;
+ 
+ namespace opts {
+ 
++extern cl::opt<PrefetchInsertionKind> PrefetchInsertionMode;
++
+ extern cl::opt<bool> PrintAll;
++extern cl::opt<bool> PrintPrefetch;
+ extern cl::opt<bool> PrintDynoStats;
+ extern cl::opt<bool> DumpDotAll;
+ extern bool shouldDumpDot(const bolt::BinaryFunction &Function);
+@@ -451,6 +455,10 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+ 
+   Manager.registerPass(std::make_unique<Inliner>(PrintInline));
+ 
++  Manager.registerPass(
++      std::make_unique<PrefetchInsertion>(opts::PrintPrefetch),
++      opts::PrefetchInsertionMode != opts::PF_None);
++
+   Manager.registerPass(std::make_unique<IdenticalCodeFolding>(PrintICF),
+                        opts::ICF != IdenticalCodeFolding::ICFLevel::None);
+ 
+diff --git a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+index 9fd3cdb90..ba48190d6 100644
+--- a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
++++ b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+@@ -2334,6 +2334,236 @@ public:
+     Inst.addOperand(MCOperand::createReg(AddrSegmentReg)); // AddrSegmentReg
+   }
+ 
++  bool supportsDataPrefetch() const override { return true; }
++
++  bool createPrefetchFromLoad(MCInst &Prefetch, const MCInst &LoadInst,
++                              MCPhysReg Reg) const override {
++    const int MemOpNo = getMemoryOperandNo(LoadInst);
++    if (MemOpNo < 0)
++      return false;
++    const unsigned Off = static_cast<unsigned>(MemOpNo);
++    if (Off + X86::AddrSegmentReg >= MCPlus::getNumPrimeOperands(LoadInst))
++      return false;
++
++    Prefetch.clear();
++    Prefetch.setOpcode(X86::PREFETCHT0);
++    for (unsigned I = 0; I < X86::AddrNumOperands; ++I)
++      Prefetch.addOperand(LoadInst.getOperand(Off + I));
++
++    MCOperand &Index = Prefetch.getOperand(X86::AddrIndexReg);
++    if (Index.getReg() != X86::NoRegister) {
++      Index.setReg(Reg);
++      return true;
++    }
++    MCOperand &Base = Prefetch.getOperand(X86::AddrBaseReg);
++    if (Base.isReg() && Base.getReg() != X86::NoRegister &&
++        Base.getReg() != X86::RIP) {
++      Base.setReg(Reg);
++      return true;
++    }
++    return false;
++  }
++
++  bool replaceMemOperandVariableReg(MCInst &Inst,
++                                    MCPhysReg Reg) const override {
++    const int MemOpNo = getMemoryOperandNo(Inst);
++    if (MemOpNo < 0)
++      return false;
++    const unsigned Off = static_cast<unsigned>(MemOpNo);
++    if (Off + X86::AddrSegmentReg >= MCPlus::getNumPrimeOperands(Inst))
++      return false;
++
++    MCOperand &Index = Inst.getOperand(Off + X86::AddrIndexReg);
++    if (Index.getReg() != X86::NoRegister) {
++      Index.setReg(Reg);
++      return true;
++    }
++    MCOperand &Base = Inst.getOperand(Off + X86::AddrBaseReg);
++    if (Base.isReg() && Base.getReg() != X86::NoRegister &&
++        Base.getReg() != X86::RIP) {
++      Base.setReg(Reg);
++      return true;
++    }
++    return false;
++  }
++
++  bool getInductionStep(const MCInst &Inst, MCPhysReg Reg,
++                        int64_t &Step) const override {
++    switch (Inst.getOpcode()) {
++    default:
++      return false;
++    case X86::INC64r:
++    case X86::INC32r:
++      if (Inst.getOperand(0).getReg() != Reg)
++        return false;
++      Step = 1;
++      return true;
++    case X86::DEC64r:
++    case X86::DEC32r:
++      if (Inst.getOperand(0).getReg() != Reg)
++        return false;
++      Step = -1;
++      return true;
++    case X86::ADD64ri8:
++    case X86::ADD64ri32:
++    case X86::ADD32ri8:
++    case X86::ADD32ri:
++      if (Inst.getOperand(0).getReg() != Reg ||
++          Inst.getOperand(1).getReg() != Reg)
++        return false;
++      Step = Inst.getOperand(2).getImm();
++      return true;
++    case X86::SUB64ri8:
++    case X86::SUB64ri32:
++    case X86::SUB32ri8:
++    case X86::SUB32ri:
++      if (Inst.getOperand(0).getReg() != Reg ||
++          Inst.getOperand(1).getReg() != Reg)
++        return false;
++      Step = -Inst.getOperand(2).getImm();
++      return true;
++    case X86::LEA64r: {
++      // lea Disp(Reg), Reg
++      if (Inst.getOperand(0).getReg() != Reg ||
++          Inst.getOperand(1).getReg() != Reg)
++        return false;
++      if (Inst.getOperand(2).getImm() != 1 ||
++          Inst.getOperand(3).getReg() != X86::NoRegister)
++        return false;
++      if (!Inst.getOperand(4).isImm())
++        return false;
++      Step = Inst.getOperand(4).getImm();
++      return true;
++    }
++    }
++  }
++
++  void createAddImmNoFlags(MCInst &Inst, MCPhysReg Dst, MCPhysReg Src,
++                           int64_t Imm) const override {
++    Inst.clear();
++    Inst.setOpcode(X86::LEA64r);
++    Inst.addOperand(MCOperand::createReg(Dst));
++    Inst.addOperand(MCOperand::createReg(Src));
++    Inst.addOperand(MCOperand::createImm(1));
++    Inst.addOperand(MCOperand::createReg(X86::NoRegister));
++    Inst.addOperand(MCOperand::createImm(Imm));
++    Inst.addOperand(MCOperand::createReg(X86::NoRegister));
++  }
++
++  void createCompare(MCInst &Inst, MCPhysReg A, MCPhysReg B, bool IsImm,
++                     int64_t Imm) const override {
++    Inst.clear();
++    if (IsImm) {
++      Inst.setOpcode(X86::CMP64ri32);
++      Inst.addOperand(MCOperand::createReg(A));
++      Inst.addOperand(MCOperand::createImm(Imm));
++      return;
++    }
++    Inst.setOpcode(X86::CMP64rr);
++    Inst.addOperand(MCOperand::createReg(A));
++    Inst.addOperand(MCOperand::createReg(B));
++  }
++
++  void createCondMoveAboveEqual(MCInst &Inst, MCPhysReg Dst,
++                                MCPhysReg Src) const override {
++    Inst.clear();
++    Inst.setOpcode(X86::CMOV64rr);
++    Inst.addOperand(MCOperand::createReg(Dst));
++    Inst.addOperand(MCOperand::createReg(Dst));
++    Inst.addOperand(MCOperand::createReg(Src));
++    Inst.addOperand(MCOperand::createImm(X86::COND_AE));
++  }
++
++  bool getLoopUpperBound(const MCInst &Cmp, const MCInst &Branch,
++                         MCPhysReg IVReg, bool ExitsOnTrue, MCPhysReg &BoundReg,
++                         int64_t &BoundImm, bool &IsStrict) const override {
++    MCPhysReg A = 0, B = 0;
++    bool HasImm = false;
++    int64_t Imm = 0;
++    switch (Cmp.getOpcode()) {
++    default:
++      return false;
++    case X86::CMP64rr:
++    case X86::CMP32rr:
++      A = Cmp.getOperand(0).getReg();
++      B = Cmp.getOperand(1).getReg();
++      break;
++    case X86::CMP64ri8:
++    case X86::CMP64ri32:
++    case X86::CMP32ri8:
++    case X86::CMP32ri:
++      A = Cmp.getOperand(0).getReg();
++      HasImm = true;
++      Imm = Cmp.getOperand(1).getImm();
++      break;
++    }
++
++    bool IVIsFirst;
++    if (A == IVReg)
++      IVIsFirst = true;
++    else if (!HasImm && B == IVReg)
++      IVIsFirst = false;
++    else
++      return false;
++
++    unsigned CC = getCondCode(Branch);
++    // Condition that holds on the loop body (non-exiting) path.
++    unsigned BodyCC = ExitsOnTrue ? getInvertedCondCode(CC) : CC;
++    if (BodyCC == X86::COND_INVALID)
++      return false;
++
++    // Pointer-style loops (p != end) with an increasing induction variable
++    // provide a strict upper bound: p < end on the loop body path.
++    if (BodyCC == X86::COND_E || BodyCC == X86::COND_NE) {
++      IsStrict = true;
++      if (HasImm) {
++        BoundReg = X86::NoRegister;
++        BoundImm = Imm;
++      } else {
++        BoundReg = IVIsFirst ? B : A;
++        BoundImm = 0;
++      }
++      return true;
++    }
++
++    if (IVIsFirst) {
++      switch (BodyCC) {
++      case X86::COND_B:
++      case X86::COND_L:
++        IsStrict = true;
++        break;
++      case X86::COND_BE:
++      case X86::COND_LE:
++        IsStrict = false;
++        break;
++      default:
++        return false;
++      }
++    } else {
++      switch (BodyCC) {
++      case X86::COND_A:
++      case X86::COND_G:
++        IsStrict = true;
++        break;
++      case X86::COND_AE:
++      case X86::COND_GE:
++        IsStrict = false;
++        break;
++      default:
++        return false;
++      }
++    }
++
++    if (HasImm) {
++      BoundReg = X86::NoRegister;
++      BoundImm = Imm;
++    } else {
++      BoundReg = IVIsFirst ? B : A;
++      BoundImm = 0;
++    }
++    return true;
++  }
++
+   InstructionListType createLoadImmediate(const MCPhysReg Dest,
+                                           uint64_t Imm) const override {
+     InstructionListType Insts;
+diff --git a/bolt/test/X86/prefetch-insertion-multi.s b/bolt/test/X86/prefetch-insertion-multi.s
+new file mode 100644
+index 000000000..d499117c7
+--- /dev/null
++++ b/bolt/test/X86/prefetch-insertion-multi.s
+@@ -0,0 +1,65 @@
++# REQUIRES: system-linux
++
++## Check that the prefetch insertion pass handles several source loads in the
++## same basic block and gathers whose address register is materialized by an
++## LEA from the value of the source load. Both behaviors can be disabled.
++##
++## The two source loads share the same induction variable, step and bound, so
++## the advanced index is clamped once and only a second load is issued for the
++## second source load (the shared index register is reused).
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q
++
++## One prefetch for the LEA-materialized address of the first source load and
++## one for the direct gather of the second one.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.out \
++# RUN:   --prefetch-insertion=hot --prefetch-distance=8 --prefetch-min-count=100 \
++# RUN:   -print-prefetch | FileCheck --check-prefix=ALL %s
++# ALL: BOLT-INFO: prefetch insertion: inserted 2 prefetch(es) in 1 function(s)
++# ALL: leaq
++# ALL-NEXT: cmpq
++# ALL-NEXT: cmovaeq
++# ALL-NEXT: movq
++# ALL-NEXT: prefetcht0
++# ALL-NEXT: movq
++# ALL-NEXT: movq
++# ALL-NEXT: prefetcht0
++
++## Without LEA indirection only the direct gather of the second source load is
++## prefetched.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.nolea \
++# RUN:   --prefetch-insertion=hot --prefetch-distance=8 --prefetch-min-count=100 \
++# RUN:   --prefetch-indirect-index=false -print-prefetch \
++# RUN:   | FileCheck --check-prefix=NOLEA %s
++# NOLEA: BOLT-INFO: prefetch insertion: inserted 1 prefetch(es) in 1 function(s)
++
++## Profile: the loop is hot.
++# FDATA: 0 [unknown] 0 1 main 0 0 1
++# FDATA: 1 main #.Jback# 1 main #.Jloop# 0 10000
++
++	.text
++	.globl	main
++	.type	main, %function
++	.size	main, .Jend-main
++main:
++	xorl	%eax, %eax
++	xorl	%ecx, %ecx
++.Jloop:
++	cmpq	%rdx, %rcx
++	jae	.Jexit
++	movq	(%rsi,%rcx,8), %r8
++	movq	8(%rsi,%rcx,8), %r9
++	leaq	(%rdi,%r8,8), %r10
++	movq	(%r10), %rax
++	movq	(%rdi,%r9,8), %r11
++	addq	%r11, %rax
++	incq	%rcx
++.Jback:
++	jmp	.Jloop
++.Jexit:
++	retq
++# For relocations against .text
++	call	exit
++.Jend:
+diff --git a/bolt/test/X86/prefetch-insertion-nested.s b/bolt/test/X86/prefetch-insertion-nested.s
+new file mode 100644
+index 000000000..423dcd0e2
+--- /dev/null
++++ b/bolt/test/X86/prefetch-insertion-nested.s
+@@ -0,0 +1,60 @@
++# REQUIRES: system-linux
++
++## Check that the prefetch insertion pass considers loops nested in a cold
++## outer loop. The hot loop below is the inner one; the outer loop is executed
++## only twice. Without nested loop support the pass finds no hot loop.
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q
++
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.out \
++# RUN:   --prefetch-insertion=hot --prefetch-distance=8 --prefetch-min-count=100 \
++# RUN:   -print-prefetch | FileCheck --check-prefix=NESTED %s
++# NESTED: BOLT-INFO: prefetch insertion: inserted 1 prefetch(es) in 1 function(s)
++# NESTED: leaq
++# NESTED-NEXT: cmpq
++# NESTED-NEXT: cmovaeq
++# NESTED-NEXT: movq
++# NESTED-NEXT: prefetcht0
++
++## The same binary without nested loop support: the outer loop is the only
++## top-level loop and it is cold, so nothing is inserted.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.outer \
++# RUN:   --prefetch-insertion=hot --prefetch-distance=8 --prefetch-min-count=100 \
++# RUN:   --prefetch-nested-loops=false | FileCheck --check-prefix=OUTER %s
++# OUTER-NOT: BOLT-INFO: prefetch insertion
++
++## Profile: the inner loop is hot. The back edge of the outer loop has no
++## profile, so the outer loop is not considered hot.
++# FDATA: 0 [unknown] 0 1 main 0 0 1
++# FDATA: 1 main #.Jback# 1 main #.Jloop# 0 10000
++
++	.text
++	.globl	main
++	.type	main, %function
++	.size	main, .Jend-main
++main:
++	xorl	%eax, %eax
++	xorl	%r12d, %r12d
++	xorl	%r13d, %r13d
++.Jouter:
++	xorl	%ecx, %ecx
++.Jloop:
++	cmpq	%rdx, %rcx
++	jae	.Jinnerdone
++	movq	(%rsi,%rcx,8), %r8
++	movq	(%rdi,%r8,8), %rax
++	addq	%rax, %r13
++	incq	%rcx
++.Jback:
++	jmp	.Jloop
++.Jinnerdone:
++	incq	%r12
++.Jouterback:
++	cmpq	$2, %r12
++	jl	.Jouter
++	retq
++# For relocations against .text
++	call	exit
++.Jend:
+diff --git a/bolt/test/X86/prefetch-insertion-subreg.s b/bolt/test/X86/prefetch-insertion-subreg.s
+new file mode 100644
+index 000000000..70760cef9
+--- /dev/null
++++ b/bolt/test/X86/prefetch-insertion-subreg.s
+@@ -0,0 +1,48 @@
++# REQUIRES: system-linux
++
++## Check that a gather whose address register is the 32-bit sub-register of the
++## register that received the loaded value is recognized. A 32-bit load
++## zero-extends, so the 64-bit register used in the address holds exactly the
++## loaded value (this is what compilers emit for `uint32_t v = index[i];`).
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q
++
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.out \
++# RUN:   --prefetch-insertion=hot --prefetch-distance=8 --prefetch-min-count=100 \
++# RUN:   -print-prefetch | FileCheck --check-prefix=ALL %s
++# ALL: BOLT-INFO: prefetch insertion: inserted 1 prefetch(es) in 1 function(s)
++# ALL: leaq
++# ALL-NEXT: cmpq
++# ALL-NEXT: cmovaeq
++# ALL-NEXT: movl
++# ALL-NEXT: prefetcht0
++
++## Profile: the loop is hot.
++# FDATA: 0 [unknown] 0 1 main 0 0 1
++# FDATA: 1 main #.Jback# 1 main #.Jloop# 0 10000
++
++	.text
++	.globl	main
++	.type	main, %function
++	.size	main, .Jend-main
++main:
++	xorl	%eax, %eax
++	xorl	%ecx, %ecx
++.Jloop:
++	cmpq	%rdx, %rcx
++	jae	.Jexit
++	## Source load into a 32-bit register.
++	movl	(%rsi,%rcx,4), %r8d
++	## The address uses the corresponding 64-bit register.
++	movq	(%rdi,%r8,8), %r9
++	addq	%r9, %rax
++	incq	%rcx
++.Jback:
++	jmp	.Jloop
++.Jexit:
++	retq
++# For relocations against .text
++	call	exit
++.Jend:
+diff --git a/bolt/test/X86/prefetch-insertion.s b/bolt/test/X86/prefetch-insertion.s
+new file mode 100644
+index 000000000..1057464d6
+--- /dev/null
++++ b/bolt/test/X86/prefetch-insertion.s
+@@ -0,0 +1,67 @@
++# REQUIRES: system-linux
++
++## Check that the prefetch insertion pass inserts a prefetch for a hot gather
++## loop (data[index[i]]) and that it does not fire when disabled or when the
++## loop is not hot enough.
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q
++
++## Disabled: no prefetch insertion.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.none \
++# RUN:   --prefetch-insertion=none | FileCheck --check-prefix=OFF %s
++# OFF-NOT: BOLT-INFO: prefetch insertion
++
++## Hot gather loop: one prefetch for data[index[i]] is inserted.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.out \
++# RUN:   --prefetch-insertion=hot --prefetch-distance=8 \
++# RUN:   --prefetch-min-count=100 -print-prefetch \
++# RUN:   | FileCheck --check-prefix=HOT %s
++# HOT: BOLT-INFO: prefetch insertion: inserted 1 prefetch(es) in 1 function(s)
++
++## The inserted sequence clamps the duplicated index with the loop bound,
++## reloads the index and prefetches the gather address.
++# HOT: leaq
++# HOT-NEXT: cmpq
++# HOT-NEXT: cmovaeq
++# HOT-NEXT: movq
++# HOT-NEXT: prefetcht0
++
++## 'profile' mode without a memory profile: gather loads are not known to miss,
++## so nothing is inserted.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.noprof \
++# RUN:   --prefetch-insertion=profile | FileCheck --check-prefix=PROFILE %s
++# PROFILE-NOT: BOLT-INFO: prefetch insertion
++
++## The same loop, but with the hotness threshold above the profile count.
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.cold \
++# RUN:   --prefetch-insertion=hot --prefetch-min-count=100000 \
++# RUN:   | FileCheck --check-prefix=NOTHOT %s
++# NOTHOT-NOT: BOLT-INFO: prefetch insertion
++
++## Profile: the back edge of the gather loop is taken 10000 times.
++# FDATA: 0 [unknown] 0 1 main 0 0 1
++# FDATA: 1 main #.Jback# 1 main #.Jloop# 0 10000
++
++	.text
++	.globl	main
++	.type	main, %function
++	.size	main, .Jend-main
++main:
++	xorl	%eax, %eax
++	xorl	%ecx, %ecx
++.Jloop:
++	cmpq	%rdx, %rcx
++	jae	.Jexit
++	movq	(%rsi,%rcx,8), %r8
++	movq	(%rdi,%r8,8), %r9
++	addq	%r9, %rax
++	incq	%rcx
++.Jback:
++	jmp	.Jloop
++.Jexit:
++	retq
++# For relocations against .text
++	call	exit
++.Jend:

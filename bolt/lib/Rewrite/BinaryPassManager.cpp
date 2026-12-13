@@ -25,6 +25,7 @@
 #include "bolt/Passes/LoopInversionPass.h"
 #include "bolt/Passes/MCF.h"
 #include "bolt/Passes/PLTCall.h"
+#include "bolt/Passes/PrefetchInsertion.h"
 #include "bolt/Passes/PatchEntries.h"
 #include "bolt/Passes/PointerAuthCFIAnalyzer.h"
 #include "bolt/Passes/PointerAuthCFIFixup.h"
@@ -51,7 +52,10 @@ using namespace llvm;
 
 namespace opts {
 
+extern cl::opt<PrefetchInsertionKind> PrefetchInsertionMode;
+
 extern cl::opt<bool> PrintAll;
+extern cl::opt<bool> PrintPrefetch;
 extern cl::opt<bool> PrintDynoStats;
 extern cl::opt<bool> DumpDotAll;
 extern bool shouldDumpDot(const bolt::BinaryFunction &Function);
@@ -450,6 +454,10 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
                        opts::RegReAssign);
 
   Manager.registerPass(std::make_unique<Inliner>(PrintInline));
+
+  Manager.registerPass(
+      std::make_unique<PrefetchInsertion>(opts::PrintPrefetch),
+      opts::PrefetchInsertionMode != opts::PF_None);
 
   Manager.registerPass(std::make_unique<IdenticalCodeFolding>(PrintICF),
                        opts::ICF != IdenticalCodeFolding::ICFLevel::None);
