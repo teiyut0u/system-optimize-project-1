@@ -37,6 +37,8 @@ docker 打包相关文件在 [`docker/`](docker/)
 
 `docker/launch.sh --help`会输出详细的使用信息。推荐使用启动脚本，可以自动完成一些配置。
 
+假设存在默认镜像，可以一键运行所有流程 `docker/launch.sh run_all.sh`，其中结果会放在`results/`
+
 # 设计文档
 
 设计文档在 [`design_document/design_document.pdf`](design_document/design_document.pdf)
